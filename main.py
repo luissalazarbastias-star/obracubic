@@ -1486,9 +1486,16 @@ def generar_excel_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_u
                 ws.cell(row=fila, column=col).fill = fill_gris
         fila += 1
 
-    fila_total("Subtotal materiales", datos_pres.get("subtotal_materiales", 0))
+    fila_total("Materiales", datos_pres.get("subtotal_materiales", 0))
     fila_total("Mano de obra", datos_pres.get("mano_obra", 0))
-    fila_total(f"Margen ({datos_pres.get('margen_pct', 0):.0f}%)", datos_pres.get("margen", 0))
+    _cd = datos_pres.get("costo_directo",
+                         datos_pres.get("subtotal_materiales", 0) + datos_pres.get("mano_obra", 0))
+    fila_total("Costo directo", _cd)
+    if "gg" in datos_pres or "utilidad" in datos_pres:
+        fila_total(f"Gastos generales ({datos_pres.get('gg_pct', 0):.1f}%)", datos_pres.get("gg", 0))
+        fila_total(f"Utilidad ({datos_pres.get('utilidad_pct', 0):.1f}%)", datos_pres.get("utilidad", 0))
+    else:
+        fila_total(f"GG y utilidad ({datos_pres.get('margen_pct', 0):.0f}%)", datos_pres.get("margen", 0))
     fila_total("Neto (sin IVA)", datos_pres.get("neto", 0))
     fila_total("IVA (19%)", datos_pres.get("iva", 0))
     fila_total("TOTAL CON IVA", datos_pres.get("total", 0), resaltar=True)
@@ -1878,16 +1885,30 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
 
     # --- Resumen ---
     story.append(Paragraph("Resumen", estilo_seccion))
-    pct_ggu = datos_pres.get("margen_pct", 0) or 0
     filas_tot = [
         ["Materiales", _clp(datos_pres.get("subtotal_materiales", 0))],
         ["Mano de obra", _clp(datos_pres.get("mano_obra", 0))],
         ["COSTO DIRECTO", _clp(costo_directo)],
-        [f"Gastos generales y utilidad ({pct_ggu:.0f}%)", _clp(datos_pres.get("margen", 0))],
+    ]
+    if "gg" in datos_pres or "utilidad" in datos_pres:
+        # Formato nuevo: gastos generales y utilidad separados, ambos sobre costo directo
+        filas_tot += [
+            [f"Gastos generales ({datos_pres.get('gg_pct', 0):.1f}% s/ costo directo)",
+             _clp(datos_pres.get("gg", 0))],
+            [f"Utilidad ({datos_pres.get('utilidad_pct', 0):.1f}% s/ costo directo)",
+             _clp(datos_pres.get("utilidad", 0))],
+        ]
+    else:
+        # Presupuestos guardados antes del cambio
+        filas_tot.append([
+            f"Gastos generales y utilidad ({datos_pres.get('margen_pct', 0):.0f}%)",
+            _clp(datos_pres.get("margen", 0))])
+    filas_tot += [
         ["Neto (sin IVA)", _clp(datos_pres.get("neto", 0))],
         ["IVA (19%)", _clp(datos_pres.get("iva", 0))],
         ["TOTAL PRESUPUESTO", _clp(datos_pres.get("total", 0))],
     ]
+    fila_total_idx = len(filas_tot) - 1
     tabla_tot = Table(filas_tot, colWidths=[13.2*cm, 4.3*cm])
     tabla_tot.setStyle(TableStyle([
         ("FONTSIZE", (0, 0), (-1, -1), 9.5),
@@ -1898,10 +1919,10 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
         ("LINEBELOW", (0, 0), (-1, -2), 0.4, colors.HexColor("#DDDDDD")),
         ("BACKGROUND", (0, 2), (-1, 2), colors.HexColor("#F2F2F2")),
         ("FONTNAME", (0, 2), (-1, 2), "Helvetica-Bold"),
-        ("BACKGROUND", (0, 6), (-1, 6), NARANJA),
-        ("TEXTCOLOR", (0, 6), (-1, 6), colors.white),
-        ("FONTNAME", (0, 6), (-1, 6), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 6), (-1, 6), 11),
+        ("BACKGROUND", (0, fila_total_idx), (-1, fila_total_idx), NARANJA),
+        ("TEXTCOLOR", (0, fila_total_idx), (-1, fila_total_idx), colors.white),
+        ("FONTNAME", (0, fila_total_idx), (-1, fila_total_idx), "Helvetica-Bold"),
+        ("FONTSIZE", (0, fila_total_idx), (-1, fila_total_idx), 11),
     ]))
     story.append(tabla_tot)
 
@@ -7093,16 +7114,41 @@ if option == "Presupuesto":
 
     st.success(f"**Mano de obra: {fmt_clp(costo_mano_obra)}**")
 
-    # --- Margen de ganancia ---
+    # --- Costo directo ---
+    costo_directo = subtotal_materiales + costo_mano_obra
+
+    # --- Gastos generales y utilidad ---
     st.write("---")
-    st.subheader("3. Margen de ganancia")
-    pct_margen = st.number_input("Margen de ganancia (%)", min_value=0.0, value=15.0, step=5.0, key="margen_pct")
-    base_margen = subtotal_materiales + costo_mano_obra
-    monto_margen = base_margen * (pct_margen / 100)
-    st.caption(f"{pct_margen:.0f}% sobre (materiales + mano de obra) = {fmt_clp(monto_margen)}")
+    st.subheader("3. Gastos generales y utilidad")
+    st.caption(
+        "Ambos se calculan sobre el **costo directo** (materiales + mano de obra), "
+        "en paralelo — la utilidad no se aplica sobre los gastos generales."
+    )
+    cgg1, cgg2 = st.columns(2)
+    with cgg1:
+        pct_gg = st.number_input(
+            "Gastos generales (%)", min_value=0.0, value=12.0, step=1.0, key="gg_pct",
+            help="Lo que te cuesta operar la obra: instalación de faena, supervisión, "
+                 "traslados, seguros, permisos. En Chile suele ir entre 10% y 20%.",
+        )
+    with cgg2:
+        pct_utilidad = st.number_input(
+            "Utilidad (%)", min_value=0.0, value=15.0, step=1.0, key="utilidad_pct",
+            help="Tu ganancia sobre el costo directo. Referencia de mercado: 15% a 30%.",
+        )
+
+    monto_gg = costo_directo * (pct_gg / 100)
+    monto_utilidad = costo_directo * (pct_utilidad / 100)
+    monto_ggu = monto_gg + monto_utilidad
+
+    st.caption(
+        f"Costo directo {fmt_clp(costo_directo)}  ·  "
+        f"GG {pct_gg:.0f}% = {fmt_clp(monto_gg)}  ·  "
+        f"Utilidad {pct_utilidad:.0f}% = {fmt_clp(monto_utilidad)}"
+    )
 
     # --- Totales con IVA ---
-    neto = subtotal_materiales + costo_mano_obra + monto_margen
+    neto = costo_directo + monto_ggu
     iva = neto * 0.19
     total_con_iva = neto + iva
 
@@ -7111,12 +7157,13 @@ if option == "Presupuesto":
 
     res1, res2 = st.columns(2)
     with res1:
-        st.markdown(f"Subtotal materiales: **{fmt_clp(subtotal_materiales)}**")
+        st.markdown(f"Materiales: **{fmt_clp(subtotal_materiales)}**")
         st.markdown(f"Mano de obra: **{fmt_clp(costo_mano_obra)}**")
-        st.markdown(f"Margen ({pct_margen:.0f}%): **{fmt_clp(monto_margen)}**")
+        st.markdown(f"Costo directo: **{fmt_clp(costo_directo)}**")
     with res2:
-        st.markdown(f"Neto (sin IVA): **{fmt_clp(neto)}**")
-        st.markdown(f"IVA (19%): **{fmt_clp(iva)}**")
+        st.markdown(f"Gastos generales ({pct_gg:.0f}%): **{fmt_clp(monto_gg)}**")
+        st.markdown(f"Utilidad ({pct_utilidad:.0f}%): **{fmt_clp(monto_utilidad)}**")
+        st.markdown(f"Neto (sin IVA): **{fmt_clp(neto)}**  ·  IVA: **{fmt_clp(iva)}**")
 
     st.markdown(
         f"<div style='background:#1a3a1a;border-radius:8px;padding:14px 18px;margin-top:10px;"
@@ -7128,13 +7175,19 @@ if option == "Presupuesto":
 
     st.caption("Los precios son referenciales y definidos por ti. Ajusta a tu proveedor y a tu realidad de obra.")
 
-    # Guardar el presupuesto en session_state para el PDF (paso siguiente)
+    # Guardar el presupuesto en session_state para el PDF y el Excel
     st.session_state["presupuesto_actual"] = {
         "items": items_presupuesto,
         "subtotal_materiales": subtotal_materiales,
         "mano_obra": costo_mano_obra,
-        "margen_pct": pct_margen,
-        "margen": monto_margen,
+        "costo_directo": costo_directo,
+        "gg_pct": pct_gg,
+        "gg": monto_gg,
+        "utilidad_pct": pct_utilidad,
+        "utilidad": monto_utilidad,
+        # Compatibilidad con presupuestos guardados antes del cambio
+        "margen_pct": pct_gg + pct_utilidad,
+        "margen": monto_ggu,
         "neto": neto,
         "iva": iva,
         "total": total_con_iva,
