@@ -464,7 +464,8 @@ def medida_de_partida_apu(bloque):
     return 0.0, ""
 
 
-def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0, pct_ggu=25.0):
+def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0,
+                            pct_gg=12.0, pct_utilidad=15.0):
     """Arma un APU completo a partir de un bloque de cubicación.
 
     Usa precios y rendimientos REFERENCIALES: el resultado es un punto de partida
@@ -504,18 +505,22 @@ def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0, pct_ggu=25.0)
 
     sub_mat = sum((m.get("Cantidad") or 0) * (m.get("Precio unitario") or 0) for m in materiales)
     sub_mo = sum((m.get("Cantidad") or 0) * (m.get("Precio unitario") or 0) for m in mano_obra)
-    monto_leyes = sub_mo * (pct_leyes / 100)
-    monto_herr = sub_mo * (pct_herr / 100)
-    costo_directo = sub_mat + sub_mo + monto_leyes + monto_herr
-    monto_ggu = costo_directo * (pct_ggu / 100)
-    total = costo_directo + monto_ggu
+    _c = calcular_costo_partida(sub_mat, sub_mo, pct_leyes, pct_herr)
+    monto_leyes = _c["leyes"]
+    monto_herr = _c["herramientas"]
+    costo_directo = _c["costo_directo"]
+    _r = aplicar_recargos(costo_directo, pct_gg, pct_utilidad)
+    total = _r["neto"]
+    monto_ggu = _r["gg"] + _r["utilidad"]
 
     return {
         "rubro": rubro, "partida": partida, "unidad": uni_med, "cantidad": medida,
         "materiales": materiales, "mano_obra": mano_obra,
         "sub_mat": sub_mat, "sub_mo": sub_mo,
         "leyes": monto_leyes, "herr": monto_herr,
-        "pct_leyes": pct_leyes, "pct_herr": pct_herr, "pct_ggu": pct_ggu,
+        "pct_leyes": pct_leyes, "pct_herr": pct_herr,
+        "pct_gg": pct_gg, "pct_utilidad": pct_utilidad, "pct_ggu": pct_gg + pct_utilidad,
+        "gg": _r["gg"], "utilidad": _r["utilidad"],
         "costo_directo": costo_directo, "ggu": monto_ggu, "total": total,
         "precio_unitario": (total / medida) if medida > 0 else 0.0,
         "revisado": False,
@@ -1613,6 +1618,10 @@ def generar_excel_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_u
 
     fila_total("Materiales", datos_pres.get("subtotal_materiales", 0))
     fila_total("Mano de obra", datos_pres.get("mano_obra", 0))
+    if datos_pres.get("leyes"):
+        fila_total(f"Leyes sociales ({datos_pres.get('pct_leyes', 0):.0f}%)", datos_pres["leyes"])
+    if datos_pres.get("herramientas"):
+        fila_total(f"Herramientas ({datos_pres.get('pct_herr', 0):.0f}%)", datos_pres["herramientas"])
     _cd = datos_pres.get("costo_directo",
                          datos_pres.get("subtotal_materiales", 0) + datos_pres.get("mano_obra", 0))
     fila_total("Costo directo", _cd)
@@ -1759,11 +1768,21 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
     # Recargos y totales
     S.append(Paragraph("3. Recargos y totales", h_sec))
     res = [
-        ("Leyes sociales", clp(datos_apu.get("leyes", 0))),
-        ("Herramientas", clp(datos_apu.get("herr", 0))),
+        (f"Leyes sociales ({datos_apu.get('pct_leyes', 0):.0f}% s/ mano de obra)",
+         clp(datos_apu.get("leyes", 0))),
+        (f"Herramientas ({datos_apu.get('pct_herr', 0):.0f}% s/ mano de obra)",
+         clp(datos_apu.get("herr", 0))),
         ("Costo directo", clp(datos_apu.get("costo_directo", 0))),
-        ("Gastos grales. + utilidad", clp(datos_apu.get("ggu", 0))),
     ]
+    if "gg" in datos_apu or "utilidad" in datos_apu:
+        res += [
+            (f"Gastos generales ({datos_apu.get('pct_gg', 0):.0f}% s/ costo directo)",
+             clp(datos_apu.get("gg", 0))),
+            (f"Utilidad ({datos_apu.get('pct_utilidad', 0):.0f}% s/ costo directo)",
+             clp(datos_apu.get("utilidad", 0))),
+        ]
+    else:
+        res.append(("Gastos grales. + utilidad", clp(datos_apu.get("ggu", 0))))
     tr = Table([[Paragraph(a, celda), Paragraph(b, ParagraphStyle("r", parent=celda, alignment=2))]
                 for a, b in res], colWidths=[12.9 * cm, 4.0 * cm])
     tr.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -2), 0.4, colors.HexColor("#DDDDDD")),
@@ -1835,67 +1854,154 @@ def _medida_de_partida(rubro, partida):
     return cantidad, (unidad or "gl")
 
 
-def construir_itemizado(datos_pres):
-    """Convierte los items (nivel material) en un itemizado jerárquico por partida.
+def calcular_costo_partida(sub_mat, sub_mo, pct_leyes=0.0, pct_herr=0.0):
+    """Motor único de costo directo de una partida.
 
-    Devuelve (capitulos, costo_directo). Cada capítulo:
-        {"codigo": "1", "rubro": "Hormigón", "total": 0, "partidas": [...]}
-    Cada partida:
-        {"codigo": "1.1", "partida": "Radier", "unidad": "m³", "cantidad": 4.73,
-         "materiales": 0, "mano_obra": 0, "total": 0, "pu": 0,
-         "incidencia": 0.0, "detalle": [items de material]}
+    Lo usan tanto el APU como el presupuesto, para que la misma partida no dé
+    dos números distintos según por dónde se calcule.
 
-    La mano de obra global se prorratea entre partidas según su costo de materiales.
+    Devuelve un dict con materiales, mano de obra, leyes sociales, herramientas
+    y el costo directo (que incluye los cuatro).
     """
-    items = datos_pres.get("items", []) or []
-    total_mat = sum(it.get("subtotal", 0) or 0 for it in items)
-    mo_total = datos_pres.get("mano_obra", 0) or 0
+    sub_mat = float(sub_mat or 0)
+    sub_mo = float(sub_mo or 0)
+    leyes = sub_mo * (float(pct_leyes or 0) / 100)
+    herr = sub_mo * (float(pct_herr or 0) / 100)
+    return {
+        "materiales": sub_mat,
+        "mano_obra": sub_mo,
+        "leyes": leyes,
+        "herramientas": herr,
+        "costo_directo": sub_mat + sub_mo + leyes + herr,
+    }
 
+
+def aplicar_recargos(costo_directo, pct_gg=0.0, pct_utilidad=0.0, pct_iva=19.0):
+    """Gastos generales y utilidad, ambos sobre el costo directo (en paralelo,
+    no en cascada), más IVA sobre el neto. Criterio estándar en Chile."""
+    cd = float(costo_directo or 0)
+    gg = cd * (float(pct_gg or 0) / 100)
+    utilidad = cd * (float(pct_utilidad or 0) / 100)
+    neto = cd + gg + utilidad
+    iva = neto * (float(pct_iva or 0) / 100)
+    return {
+        "costo_directo": cd, "gg": gg, "utilidad": utilidad,
+        "neto": neto, "iva": iva, "total": neto + iva,
+    }
+
+
+def _subtotal_filas(filas):
+    """Suma Cantidad x Precio unitario de una lista de filas de APU."""
+    return float(sum((f.get("Cantidad") or 0) * (f.get("Precio unitario") or 0)
+                     for f in (filas or [])))
+
+
+def calcular_presupuesto(datos_pres, apus=None):
+    """Motor del presupuesto. Devuelve (capitulos, totales).
+
+    Para cada partida busca primero un APU guardado; si existe, usa su costo
+    directo real (materiales + mano de obra + leyes + herramientas calculados
+    con rendimiento). Si no existe, estima: toma los materiales del presupuesto
+    y prorratea la mano de obra global según el costo de materiales.
+
+    Los gastos generales y la utilidad se aplican al final, sobre el costo
+    directo total, en paralelo.
+    """
+    if apus is None:
+        try:
+            apus = st.session_state.get("apus_guardados", {})
+        except Exception:
+            apus = {}
+
+    items = datos_pres.get("items", []) or []
+    mo_global = float(datos_pres.get("mano_obra", 0) or 0)
+    pct_leyes = float(datos_pres.get("pct_leyes", 0) or 0)
+    pct_herr = float(datos_pres.get("pct_herr", 0) or 0)
+    pct_gg = float(datos_pres.get("gg_pct", 0) or 0)
+    pct_utilidad = float(datos_pres.get("utilidad_pct", 0) or 0)
+
+    # Agrupar los materiales del presupuesto por partida, preservando el orden
     orden, grupos = [], {}
     for it in items:
         clave = (it.get("rubro", ""), it.get("partida", ""))
         if clave not in grupos:
-            grupos[clave] = {"materiales": 0, "detalle": []}
+            grupos[clave] = {"materiales": 0.0, "detalle": []}
             orden.append(clave)
         grupos[clave]["materiales"] += it.get("subtotal", 0) or 0
         grupos[clave]["detalle"].append(it)
 
-    n_part = len(orden) or 1
-    capitulos, indice_cap = [], {}
+    # La mano de obra global solo se reparte entre las partidas SIN APU
+    mat_sin_apu = sum(grupos[c]["materiales"] for c in orden
+                      if f"{c[0]}||{c[1]}" not in apus)
+    n_sin_apu = sum(1 for c in orden if f"{c[0]}||{c[1]}" not in apus) or 1
 
+    capitulos, indice_cap = [], {}
     for rubro, partida in orden:
         g = grupos[(rubro, partida)]
-        if total_mat > 0:
-            mo_part = mo_total * (g["materiales"] / total_mat)
-        else:
-            mo_part = mo_total / n_part
-        costo = g["materiales"] + mo_part
+        apu = apus.get(f"{rubro}||{partida}")
 
-        cantidad, unidad = _medida_de_partida(rubro, partida)
+        if apu:
+            # Costo directo real, tomado del APU de la partida
+            costos = calcular_costo_partida(
+                apu.get("sub_mat", 0), apu.get("sub_mo", 0),
+                apu.get("pct_leyes", 0), apu.get("pct_herr", 0))
+            cantidad = float(apu.get("cantidad") or 0)
+            unidad = apu.get("unidad") or ""
+            origen = "APU"
+            detalle = apu.get("materiales", []) or g["detalle"]
+        else:
+            # Estimación: materiales del presupuesto + mano de obra prorrateada
+            if mat_sin_apu > 0:
+                mo_part = mo_global * (g["materiales"] / mat_sin_apu)
+            else:
+                mo_part = mo_global / n_sin_apu
+            costos = calcular_costo_partida(g["materiales"], mo_part, pct_leyes, pct_herr)
+            cantidad, unidad = _medida_de_partida(rubro, partida)
+            origen = "estimado"
+            detalle = g["detalle"]
+
         if not cantidad:
             cantidad, unidad = 1.0, "gl"
 
         if rubro not in indice_cap:
             indice_cap[rubro] = len(capitulos)
-            capitulos.append({
-                "codigo": str(len(capitulos) + 1), "rubro": rubro,
-                "partidas": [], "total": 0,
-            })
+            capitulos.append({"codigo": str(len(capitulos) + 1), "rubro": rubro,
+                              "partidas": [], "total": 0.0})
         cap = capitulos[indice_cap[rubro]]
         cap["partidas"].append({
             "codigo": f"{cap['codigo']}.{len(cap['partidas']) + 1}",
             "partida": partida, "unidad": unidad, "cantidad": cantidad,
-            "materiales": g["materiales"], "mano_obra": mo_part,
-            "total": costo, "pu": (costo / cantidad) if cantidad else costo,
-            "detalle": g["detalle"],
+            "origen": origen, "detalle": detalle,
+            "materiales": costos["materiales"], "mano_obra": costos["mano_obra"],
+            "leyes": costos["leyes"], "herramientas": costos["herramientas"],
+            "total": costos["costo_directo"],
+            "pu": (costos["costo_directo"] / cantidad) if cantidad else costos["costo_directo"],
         })
-        cap["total"] += costo
+        cap["total"] += costos["costo_directo"]
 
     costo_directo = sum(c["total"] for c in capitulos)
     for c in capitulos:
         for p in c["partidas"]:
             p["incidencia"] = (p["total"] / costo_directo * 100) if costo_directo else 0
-    return capitulos, costo_directo
+
+    tot = aplicar_recargos(costo_directo, pct_gg, pct_utilidad)
+    tot.update({
+        "materiales": sum(p["materiales"] for c in capitulos for p in c["partidas"]),
+        "mano_obra": sum(p["mano_obra"] for c in capitulos for p in c["partidas"]),
+        "leyes": sum(p["leyes"] for c in capitulos for p in c["partidas"]),
+        "herramientas": sum(p["herramientas"] for c in capitulos for p in c["partidas"]),
+        "gg_pct": pct_gg, "utilidad_pct": pct_utilidad,
+        "pct_leyes": pct_leyes, "pct_herr": pct_herr,
+        "con_apu": sum(1 for c in capitulos for p in c["partidas"] if p["origen"] == "APU"),
+        "estimadas": sum(1 for c in capitulos for p in c["partidas"] if p["origen"] == "estimado"),
+    })
+    return capitulos, tot
+
+
+def construir_itemizado(datos_pres):
+    """Compatibilidad: devuelve (capitulos, costo_directo) como antes del refactor."""
+    capitulos, tot = calcular_presupuesto(datos_pres)
+    return capitulos, tot["costo_directo"]
 
 
 def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usuario=None, detallado=False):
@@ -1976,7 +2082,8 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
     story.append(tabla_header)
 
     # --- Itemizado ---
-    capitulos, costo_directo = construir_itemizado(datos_pres)
+    capitulos, _tot = calcular_presupuesto(datos_pres)
+    costo_directo = _tot["costo_directo"]
 
     story.append(Paragraph("Itemizado de partidas", estilo_seccion))
 
@@ -2010,7 +2117,8 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
         for p in cap["partidas"]:
             filas.append([
                 Paragraph(p["codigo"], celda_cen),
-                Paragraph(p["partida"], celda),
+                Paragraph(p["partida"] + ("" if p.get("origen") == "APU"
+                                          else " <font size=6 color='#999999'>(estimado)</font>"), celda),
                 Paragraph(sup(p["unidad"]), celda_cen),
                 Paragraph(f"{p['cantidad']:,.2f}".replace(",", "."), celda_der),
                 Paragraph(_clp(p["pu"]), celda_der),
@@ -2028,28 +2136,24 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
     # --- Resumen ---
     story.append(Paragraph("Resumen", estilo_seccion))
     filas_tot = [
-        ["Materiales", _clp(datos_pres.get("subtotal_materiales", 0))],
-        ["Mano de obra", _clp(datos_pres.get("mano_obra", 0))],
-        ["COSTO DIRECTO", _clp(costo_directo)],
+        ["Materiales", _clp(_tot["materiales"])],
+        ["Mano de obra", _clp(_tot["mano_obra"])],
     ]
-    if "gg" in datos_pres or "utilidad" in datos_pres:
-        # Formato nuevo: gastos generales y utilidad separados, ambos sobre costo directo
-        filas_tot += [
-            [f"Gastos generales ({datos_pres.get('gg_pct', 0):.1f}% s/ costo directo)",
-             _clp(datos_pres.get("gg", 0))],
-            [f"Utilidad ({datos_pres.get('utilidad_pct', 0):.1f}% s/ costo directo)",
-             _clp(datos_pres.get("utilidad", 0))],
-        ]
-    else:
-        # Presupuestos guardados antes del cambio
-        filas_tot.append([
-            f"Gastos generales y utilidad ({datos_pres.get('margen_pct', 0):.0f}%)",
-            _clp(datos_pres.get("margen", 0))])
+    if _tot["leyes"]:
+        filas_tot.append([f"Leyes sociales ({_tot['pct_leyes']:.0f}% s/ mano de obra)",
+                          _clp(_tot["leyes"])])
+    if _tot["herramientas"]:
+        filas_tot.append([f"Herramientas ({_tot['pct_herr']:.0f}% s/ mano de obra)",
+                          _clp(_tot["herramientas"])])
     filas_tot += [
-        ["Neto (sin IVA)", _clp(datos_pres.get("neto", 0))],
-        ["IVA (19%)", _clp(datos_pres.get("iva", 0))],
-        ["TOTAL PRESUPUESTO", _clp(datos_pres.get("total", 0))],
+        ["COSTO DIRECTO", _clp(_tot["costo_directo"])],
+        [f"Gastos generales ({_tot['gg_pct']:.1f}% s/ costo directo)", _clp(_tot["gg"])],
+        [f"Utilidad ({_tot['utilidad_pct']:.1f}% s/ costo directo)", _clp(_tot["utilidad"])],
+        ["Neto (sin IVA)", _clp(_tot["neto"])],
+        ["IVA (19%)", _clp(_tot["iva"])],
+        ["TOTAL PRESUPUESTO", _clp(_tot["total"])],
     ]
+    fila_cd_idx = next(i for i, f in enumerate(filas_tot) if f[0] == "COSTO DIRECTO")
     fila_total_idx = len(filas_tot) - 1
     tabla_tot = Table(filas_tot, colWidths=[13.2*cm, 4.3*cm])
     tabla_tot.setStyle(TableStyle([
@@ -2059,8 +2163,8 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
         ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
         ("LEFTPADDING", (0, 0), (-1, -1), 8),
         ("LINEBELOW", (0, 0), (-1, -2), 0.4, colors.HexColor("#DDDDDD")),
-        ("BACKGROUND", (0, 2), (-1, 2), colors.HexColor("#F2F2F2")),
-        ("FONTNAME", (0, 2), (-1, 2), "Helvetica-Bold"),
+        ("BACKGROUND", (0, fila_cd_idx), (-1, fila_cd_idx), colors.HexColor("#F2F2F2")),
+        ("FONTNAME", (0, fila_cd_idx), (-1, fila_cd_idx), "Helvetica-Bold"),
         ("BACKGROUND", (0, fila_total_idx), (-1, fila_total_idx), NARANJA),
         ("TEXTCOLOR", (0, fila_total_idx), (-1, fila_total_idx), colors.white),
         ("FONTNAME", (0, fila_total_idx), (-1, fila_total_idx), "Helvetica-Bold"),
@@ -2106,9 +2210,13 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
                 story.append(td)
 
     story.append(Spacer(1, 14))
-    story.append(Paragraph(
-        "Valores netos (sin IVA) salvo el total. Estimación referencial generada con ObraCubic. "
-        "Verifique los valores antes de comprar.", estilo_pie))
+    _nota = ("Valores netos (sin IVA) salvo el total. Generado con ObraCubic. "
+             "Verifique los valores antes de comprar.")
+    if _tot["estimadas"]:
+        _nota += (f" Las partidas marcadas (estimado) —{_tot['estimadas']} de "
+                  f"{_tot['con_apu'] + _tot['estimadas']}— no tienen análisis de precios "
+                  "unitarios: su mano de obra se repartió a prorrata.")
+    story.append(Paragraph(_nota, estilo_pie))
 
     doc.build(story)
     buffer.seek(0)
@@ -7256,15 +7364,34 @@ if option == "Presupuesto":
 
     st.success(f"**Mano de obra: {fmt_clp(costo_mano_obra)}**")
 
-    # --- Costo directo ---
-    costo_directo = subtotal_materiales + costo_mano_obra
+    # --- Recargos sobre la mano de obra ---
+    st.write("---")
+    st.subheader("3. Recargos sobre la mano de obra")
+    st.caption(
+        "Los mismos que usa el APU, para que una partida cueste igual por los dos caminos. "
+        "Si el monto de mano de obra que pusiste arriba **ya incluye** estos recargos, déjalos en 0."
+    )
+    crm1, crm2 = st.columns(2)
+    with crm1:
+        pct_leyes_pres = st.number_input(
+            "Leyes sociales (% sobre M.O.)", min_value=0.0, value=45.0, step=1.0,
+            key="pres_leyes",
+            help="Gratificación, vacaciones y feriados, imposiciones patronales, "
+                 "cesantía y mutual. En Chile se usa entre 40% y 50%.",
+        )
+    with crm2:
+        pct_herr_pres = st.number_input(
+            "Herramientas (% sobre M.O.)", min_value=0.0, value=5.0, step=1.0,
+            key="pres_herr",
+            help="Desgaste de herramienta menor y equipos de la cuadrilla.",
+        )
 
     # --- Gastos generales y utilidad ---
     st.write("---")
-    st.subheader("3. Gastos generales y utilidad")
+    st.subheader("4. Gastos generales y utilidad")
     st.caption(
-        "Ambos se calculan sobre el **costo directo** (materiales + mano de obra), "
-        "en paralelo — la utilidad no se aplica sobre los gastos generales."
+        "Ambos se calculan sobre el **costo directo**, en paralelo — "
+        "la utilidad no se aplica sobre los gastos generales."
     )
     cgg1, cgg2 = st.columns(2)
     with cgg1:
@@ -7279,61 +7406,83 @@ if option == "Presupuesto":
             help="Tu ganancia sobre el costo directo. Referencia de mercado: 15% a 30%.",
         )
 
-    monto_gg = costo_directo * (pct_gg / 100)
-    monto_utilidad = costo_directo * (pct_utilidad / 100)
-    monto_ggu = monto_gg + monto_utilidad
-
-    st.caption(
-        f"Costo directo {fmt_clp(costo_directo)}  ·  "
-        f"GG {pct_gg:.0f}% = {fmt_clp(monto_gg)}  ·  "
-        f"Utilidad {pct_utilidad:.0f}% = {fmt_clp(monto_utilidad)}"
-    )
-
-    # --- Totales con IVA ---
-    neto = costo_directo + monto_ggu
-    iva = neto * 0.19
-    total_con_iva = neto + iva
+    # --- Cálculo con el motor único (el mismo que usan el PDF y el Excel) ---
+    st.session_state["presupuesto_actual"] = {
+        "items": items_presupuesto,
+        "subtotal_materiales": subtotal_materiales,
+        "mano_obra": costo_mano_obra,
+        "pct_leyes": pct_leyes_pres,
+        "pct_herr": pct_herr_pres,
+        "gg_pct": pct_gg,
+        "utilidad_pct": pct_utilidad,
+    }
+    _caps, _tot = calcular_presupuesto(st.session_state["presupuesto_actual"])
+    # Guardar los totales calculados para el PDF, el Excel y el guardado del proyecto
+    st.session_state["presupuesto_actual"].update({
+        "costo_directo": _tot["costo_directo"],
+        "gg": _tot["gg"], "utilidad": _tot["utilidad"],
+        "leyes": _tot["leyes"], "herramientas": _tot["herramientas"],
+        "neto": _tot["neto"], "iva": _tot["iva"], "total": _tot["total"],
+        # Compatibilidad con presupuestos guardados antes del refactor
+        "margen_pct": pct_gg + pct_utilidad,
+        "margen": _tot["gg"] + _tot["utilidad"],
+    })
 
     st.write("---")
     st.subheader("Resumen del presupuesto")
 
+    if _tot["con_apu"]:
+        _msg = f"✓ {_tot['con_apu']} partida(s) toman su costo directo del **APU** (mano de obra por rendimiento)."
+        st.success(_msg)
+        if _tot["estimadas"]:
+            st.warning(
+                f"⚠️ {_tot['estimadas']} partida(s) no tienen APU. "
+                f"El monto de mano de obra que pusiste arriba se reparte **solo entre ellas** "
+                f"— las que ya tienen APU usan la suya. Ajusta ese monto para que cubra "
+                f"únicamente las partidas sin APU."
+            )
+    elif _tot["estimadas"]:
+        st.info(
+            "💡 Ninguna partida tiene APU. La mano de obra global se reparte a prorrata "
+            "según el costo de materiales. Genera los APU en la sección **APU** para que "
+            "cada partida tenga su precio unitario real."
+        )
+
     res1, res2 = st.columns(2)
     with res1:
-        st.markdown(f"Materiales: **{fmt_clp(subtotal_materiales)}**")
-        st.markdown(f"Mano de obra: **{fmt_clp(costo_mano_obra)}**")
-        st.markdown(f"Costo directo: **{fmt_clp(costo_directo)}**")
+        st.markdown(f"Materiales: **{fmt_clp(_tot['materiales'])}**")
+        st.markdown(f"Mano de obra: **{fmt_clp(_tot['mano_obra'])}**")
+        if _tot["leyes"]:
+            st.markdown(f"Leyes sociales ({pct_leyes_pres:.0f}%): **{fmt_clp(_tot['leyes'])}**")
+        if _tot["herramientas"]:
+            st.markdown(f"Herramientas ({pct_herr_pres:.0f}%): **{fmt_clp(_tot['herramientas'])}**")
+        st.markdown(f"Costo directo: **{fmt_clp(_tot['costo_directo'])}**")
     with res2:
-        st.markdown(f"Gastos generales ({pct_gg:.0f}%): **{fmt_clp(monto_gg)}**")
-        st.markdown(f"Utilidad ({pct_utilidad:.0f}%): **{fmt_clp(monto_utilidad)}**")
-        st.markdown(f"Neto (sin IVA): **{fmt_clp(neto)}**  ·  IVA: **{fmt_clp(iva)}**")
+        st.markdown(f"Gastos generales ({pct_gg:.0f}%): **{fmt_clp(_tot['gg'])}**")
+        st.markdown(f"Utilidad ({pct_utilidad:.0f}%): **{fmt_clp(_tot['utilidad'])}**")
+        st.markdown(f"Neto (sin IVA): **{fmt_clp(_tot['neto'])}**  ·  IVA: **{fmt_clp(_tot['iva'])}**")
 
     st.markdown(
         f"<div style='background:#1a3a1a;border-radius:8px;padding:14px 18px;margin-top:10px;"
         f"display:flex;justify-content:space-between;align-items:center;'>"
         f"<span style='font-size:16px;color:#7CFC7C;'>Total con IVA</span>"
-        f"<span style='font-size:22px;font-weight:600;color:#7CFC7C;'>{fmt_clp(total_con_iva)}</span></div>",
+        f"<span style='font-size:22px;font-weight:600;color:#7CFC7C;'>{fmt_clp(_tot['total'])}</span></div>",
         unsafe_allow_html=True,
     )
 
-    st.caption("Los precios son referenciales y definidos por ti. Ajusta a tu proveedor y a tu realidad de obra.")
+    # --- Itemizado en pantalla ---
+    with st.expander("📋 Ver itemizado por partida", expanded=False):
+        for _c in _caps:
+            st.markdown(f"**{_c['codigo']}. {_c['rubro'].upper()}** — {fmt_clp(_c['total'])}")
+            for _p in _c["partidas"]:
+                _badge = "✅ APU" if _p["origen"] == "APU" else "≈ estimado"
+                st.caption(
+                    f"{_p['codigo']}  {_p['partida']}  ·  {_p['cantidad']:.2f} {_p['unidad']}  ·  "
+                    f"{fmt_clp(_p['pu'])}/{_p['unidad']}  ·  {fmt_clp(_p['total'])}  "
+                    f"({_p['incidencia']:.1f}%)  ·  {_badge}"
+                )
 
-    # Guardar el presupuesto en session_state para el PDF y el Excel
-    st.session_state["presupuesto_actual"] = {
-        "items": items_presupuesto,
-        "subtotal_materiales": subtotal_materiales,
-        "mano_obra": costo_mano_obra,
-        "costo_directo": costo_directo,
-        "gg_pct": pct_gg,
-        "gg": monto_gg,
-        "utilidad_pct": pct_utilidad,
-        "utilidad": monto_utilidad,
-        # Compatibilidad con presupuestos guardados antes del cambio
-        "margen_pct": pct_gg + pct_utilidad,
-        "margen": monto_ggu,
-        "neto": neto,
-        "iva": iva,
-        "total": total_con_iva,
-    }
+    st.caption("Los precios son referenciales y definidos por ti. Ajusta a tu proveedor y a tu realidad de obra.")
 
     # --- Exportar presupuesto a PDF ---
     st.write("---")
@@ -7608,15 +7757,18 @@ if option == "APU":
                     lote_herr = st.number_input("Herramientas (%)", min_value=0.0, value=5.0,
                                                 step=1.0, key="lote_herr")
                 with gt3:
-                    lote_ggu = st.number_input("Gastos grales. + utilidad (%)", min_value=0.0,
-                                               value=25.0, step=1.0, key="lote_ggu")
+                    lote_gg = st.number_input("Gastos generales (%)", min_value=0.0,
+                                              value=12.0, step=1.0, key="lote_gg")
+                lote_utilidad = st.number_input("Utilidad (%)", min_value=0.0,
+                                                value=15.0, step=1.0, key="lote_utilidad")
 
                 if st.button(f"⚡ Generar los {len(persistente_apu)} APU", type="primary",
                              use_container_width=True, key="btn_generar_lote"):
                     generados, sin_medida = 0, []
                     for _clave, _bloque in persistente_apu.items():
                         try:
-                            _apu = construir_apu_automatico(_bloque, lote_leyes, lote_herr, lote_ggu)
+                            _apu = construir_apu_automatico(_bloque, lote_leyes, lote_herr,
+                                                            lote_gg, lote_utilidad)
                         except Exception:
                             import traceback
                             print("ERROR generando APU automático:", traceback.format_exc())
@@ -7668,7 +7820,8 @@ if option == "APU":
                                 st.session_state["apu_cantidad"] = float(_a.get("cantidad") or 0)
                                 st.session_state["apu_leyes"] = float(_a.get("pct_leyes", 45.0))
                                 st.session_state["apu_herr"] = float(_a.get("pct_herr", 5.0))
-                                st.session_state["apu_ggu"] = float(_a.get("pct_ggu", 25.0))
+                                st.session_state["apu_gg"] = float(_a.get("pct_gg", 12.0))
+                                st.session_state["apu_utilidad"] = float(_a.get("pct_utilidad", 15.0))
                                 st.session_state["apu_load_n"] += 1
                                 st.rerun()
                         with cd_:
@@ -7767,13 +7920,28 @@ if option == "APU":
         with rc2:
             pct_herr = st.number_input("Herramientas (% sobre M.O.)", min_value=0.0, value=5.0, step=1.0, key="apu_herr")
         with rc3:
-            pct_ggu = st.number_input("Gastos grales. + utilidad (%)", min_value=0.0, value=25.0, step=1.0, key="apu_ggu")
+            st.caption("Gastos generales y utilidad:")
+        rg1, rg2 = st.columns(2)
+        with rg1:
+            pct_gg_apu = st.number_input("Gastos generales (%)", min_value=0.0, value=12.0,
+                                         step=1.0, key="apu_gg",
+                                         help="Sobre el costo directo. Mismo criterio que el presupuesto.")
+        with rg2:
+            pct_util_apu = st.number_input("Utilidad (%)", min_value=0.0, value=15.0,
+                                           step=1.0, key="apu_utilidad",
+                                           help="Sobre el costo directo, en paralelo a los gastos generales.")
+        pct_ggu = pct_gg_apu + pct_util_apu
 
-        monto_leyes = sub_mo * (pct_leyes / 100)
-        monto_herr = sub_mo * (pct_herr / 100)
-        costo_directo = sub_mat + sub_mo + monto_leyes + monto_herr
-        monto_ggu = costo_directo * (pct_ggu / 100)
-        total_partida = costo_directo + monto_ggu
+        # Motor único: el mismo cálculo que usa el presupuesto
+        _c = calcular_costo_partida(sub_mat, sub_mo, pct_leyes, pct_herr)
+        monto_leyes = _c["leyes"]
+        monto_herr = _c["herramientas"]
+        costo_directo = _c["costo_directo"]
+        _r = aplicar_recargos(costo_directo, pct_gg_apu, pct_util_apu)
+        monto_gg_apu = _r["gg"]
+        monto_util_apu = _r["utilidad"]
+        monto_ggu = monto_gg_apu + monto_util_apu
+        total_partida = _r["neto"]
         precio_unitario = (total_partida / apu_cantidad) if apu_cantidad > 0 else 0.0
 
         # --- Resultado ---
@@ -7785,7 +7953,8 @@ if option == "APU":
             st.markdown(f"Leyes sociales ({pct_leyes:.0f}%): **{fmt_clp(monto_leyes)}**")
             st.markdown(f"Herramientas ({pct_herr:.0f}%): **{fmt_clp(monto_herr)}**")
             st.markdown(f"Costo directo: **{fmt_clp(costo_directo)}**")
-            st.markdown(f"Gastos grales. + utilidad ({pct_ggu:.0f}%): **{fmt_clp(monto_ggu)}**")
+            st.markdown(f"Gastos generales ({pct_gg_apu:.0f}%): **{fmt_clp(monto_gg_apu)}**")
+            st.markdown(f"Utilidad ({pct_util_apu:.0f}%): **{fmt_clp(monto_util_apu)}**")
             st.markdown(
                 f"<div style='margin-top:8px;padding:10px;background:#1E1E1E;border-radius:8px;'>"
                 f"<span style='color:#fff;'>Total de la partida: </span>"
@@ -7826,6 +7995,8 @@ if option == "APU":
                         "sub_mat": sub_mat, "sub_mo": sub_mo,
                         "leyes": monto_leyes, "herr": monto_herr,
                         "pct_leyes": pct_leyes, "pct_herr": pct_herr, "pct_ggu": pct_ggu,
+                        "pct_gg": pct_gg_apu, "pct_utilidad": pct_util_apu,
+                        "gg": monto_gg_apu, "utilidad": monto_util_apu,
                         "costo_directo": costo_directo, "ggu": monto_ggu,
                         "total": total_partida, "precio_unitario": precio_unitario,
                         "revisado": True,
@@ -7844,6 +8015,9 @@ if option == "APU":
                     "mano_obra": st.session_state.get("apu_mo_data", []),
                     "sub_mat": sub_mat, "sub_mo": sub_mo,
                     "leyes": monto_leyes, "herr": monto_herr,
+                    "pct_leyes": pct_leyes, "pct_herr": pct_herr,
+                    "pct_gg": pct_gg_apu, "pct_utilidad": pct_util_apu,
+                    "gg": monto_gg_apu, "utilidad": monto_util_apu,
                     "costo_directo": costo_directo, "ggu": monto_ggu,
                     "total": total_partida, "precio_unitario": precio_unitario,
                 }
