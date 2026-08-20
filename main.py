@@ -542,7 +542,7 @@ def medida_de_partida_apu(bloque):
 
 
 def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0,
-                            pct_gg=12.0, pct_utilidad=15.0):
+                            pct_gg=12.0, pct_utilidad=15.0, incluir_equipos=False):
     """Arma un APU completo a partir de un bloque de cubicación.
 
     Usa precios y rendimientos REFERENCIALES: el resultado es un punto de partida
@@ -582,7 +582,15 @@ def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0,
 
     sub_mat = sum((m.get("Cantidad") or 0) * (m.get("Precio unitario") or 0) for m in materiales)
     sub_mo = sum((m.get("Cantidad") or 0) * (m.get("Precio unitario") or 0) for m in mano_obra)
-    _c = calcular_costo_partida(sub_mat, sub_mo, pct_leyes, pct_herr)
+    # Equipos: solo si se pidieron. Los días salen del rendimiento, no se adivinan.
+    equipos = []
+    if incluir_equipos and rend > 0:
+        equipos = [{"Descripción": _n, "Unidad": _u, "Cantidad": float(_ct),
+                    "Precio unitario": int(_p)}
+                   for (_n, _u, _p, _ct) in sugerencias_equipos(partida, medida, rend)]
+    sub_equipos = sum((e["Cantidad"] or 0) * (e["Precio unitario"] or 0) for e in equipos)
+
+    _c = calcular_costo_partida(sub_mat, sub_mo, pct_leyes, pct_herr, sub_equipos)
     monto_leyes = _c["leyes"]
     monto_herr = _c["herramientas"]
     costo_directo = _c["costo_directo"]
@@ -593,9 +601,9 @@ def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0,
     return {
         "rubro": rubro, "partida": partida, "unidad": uni_med, "cantidad": medida,
         "materiales": materiales, "mano_obra": mano_obra,
-        "equipos": [], "subcontratos": [], "varios": [],
+        "equipos": equipos, "subcontratos": [], "varios": [],
         "sub_mat": sub_mat, "sub_mo": sub_mo,
-        "sub_equipos": 0.0, "sub_subcon": 0.0, "sub_varios": 0.0,
+        "sub_equipos": sub_equipos, "sub_subcon": 0.0, "sub_varios": 0.0,
         "leyes": monto_leyes, "herr": monto_herr,
         "pct_leyes": pct_leyes, "pct_herr": pct_herr,
         "pct_gg": pct_gg, "pct_utilidad": pct_utilidad, "pct_ggu": pct_gg + pct_utilidad,
@@ -836,6 +844,100 @@ RENDIMIENTOS_REFERENCIAL = [
     ("zócalo", 60),           # ml/día
     ("zocalo", 60),           # ml/día
 ]
+
+
+# ---------------------------------------------------------------
+# Sugerencias para las secciones B (equipos), D (subcontratos) y E (varios).
+# NO se rellenan solas: la app las propone y el usuario decide si las agrega.
+# Los precios son NETOS y REFERENCIALES — ajústalos con cotizaciones reales.
+# ---------------------------------------------------------------
+
+# Equipos: (nombre, unidad, precio_por_dia). La cantidad de días se calcula
+# con el rendimiento de la cuadrilla, no se adivina.
+EQUIPOS_SUGERIDOS = [
+    ("moldaje", [("Andamio modular (arriendo)", "día", 12000)]),
+    ("radier", [("Betonera 130 lt (arriendo)", "día", 18000),
+                ("Placa compactadora (arriendo)", "día", 25000)]),
+    ("emplantillado", [("Betonera 130 lt (arriendo)", "día", 18000)]),
+    ("sobrecimiento", [("Betonera 130 lt (arriendo)", "día", 18000),
+                       ("Vibrador de inmersión (arriendo)", "día", 18000)]),
+    ("cimiento", [("Betonera 130 lt (arriendo)", "día", 18000),
+                  ("Vibrador de inmersión (arriendo)", "día", 18000)]),
+    ("losa", [("Vibrador de inmersión (arriendo)", "día", 18000)]),
+    ("pilar", [("Vibrador de inmersión (arriendo)", "día", 18000)]),
+    ("viga", [("Vibrador de inmersión (arriendo)", "día", 18000)]),
+    ("hormig", [("Betonera 130 lt (arriendo)", "día", 18000)]),
+    ("ladrillo", [("Betonera 130 lt (arriendo)", "día", 18000),
+                  ("Andamio modular (arriendo)", "día", 12000)]),
+    ("bloque", [("Betonera 130 lt (arriendo)", "día", 18000)]),
+    ("estuco", [("Andamio modular (arriendo)", "día", 12000)]),
+    ("pintura", [("Andamio modular (arriendo)", "día", 12000)]),
+    ("cubierta", [("Andamio modular (arriendo)", "día", 12000)]),
+    ("techumbre", [("Andamio modular (arriendo)", "día", 12000)]),
+    ("pavimento", [("Placa compactadora (arriendo)", "día", 25000)]),
+]
+
+# Subcontratos: (nombre, unidad, precio_por_unidad). La cantidad parte igual
+# a la medida de la partida; el usuario la corrige.
+SUBCONTRATOS_SUGERIDOS = [
+    ("radier", [("Instalación eléctrica bajo radier", "m²", 6500),
+                ("Gasfitería bajo radier", "m²", 7000)]),
+    ("tabique", [("Instalación eléctrica en tabiques", "m²", 8500)]),
+    ("metalcon", [("Instalación eléctrica en tabiques", "m²", 8500)]),
+    ("cimiento", [("Movimiento de tierra con retroexcavadora", "m³", 4500)]),
+    ("sobrecimiento", [("Impermeabilización de sobrecimiento", "ml", 3500)]),
+    ("cubierta", [("Montaje de techumbre", "m²", 12000),
+                  ("Hojalatería", "ml", 9000)]),
+    ("techumbre", [("Montaje de techumbre", "m²", 12000),
+                   ("Hojalatería", "ml", 9000)]),
+    ("cerámic", [("Impermeabilización de recintos húmedos", "m²", 8000)]),
+    ("ceramic", [("Impermeabilización de recintos húmedos", "m²", 8000)]),
+]
+
+# Varios: aplican a casi cualquier partida.
+VARIOS_SUGERIDOS_GENERALES = [
+    ("Retiro de escombros", "global", 45000, 1.0),
+    ("Aseo de entrega", "m²", 1200, None),
+]
+VARIOS_SUGERIDOS_HORMIGON = [
+    ("Ensayo de probetas de hormigón", "C/U", 25000, 3.0),
+]
+
+
+def _buscar_sugerencias(tabla, partida):
+    nombre = (partida or "").lower()
+    for clave, lista in tabla:
+        if clave in nombre:
+            return lista
+    return []
+
+
+def sugerencias_equipos(partida, medida, rendimiento):
+    """Equipos probables con los DÍAS calculados: medida ÷ rendimiento.
+    Devuelve [(nombre, unidad, precio, cantidad)]."""
+    base = _buscar_sugerencias(EQUIPOS_SUGERIDOS, partida)
+    if not base:
+        return []
+    try:
+        dias = (float(medida or 0) / float(rendimiento)) if float(rendimiento or 0) > 0 else 1.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        dias = 1.0
+    dias = max(round(dias, 2), 0.5)   # medio día es el mínimo que se arrienda
+    return [(n, u, p, dias) for (n, u, p) in base]
+
+
+def sugerencias_subcontratos(partida, medida):
+    base = _buscar_sugerencias(SUBCONTRATOS_SUGERIDOS, partida)
+    return [(n, u, p, round(float(medida or 0), 2) or 1.0) for (n, u, p) in base]
+
+
+def sugerencias_varios(partida, medida):
+    salida = list(VARIOS_SUGERIDOS_GENERALES)
+    if any(k in (partida or "").lower() for k in
+           ("hormig", "radier", "cimiento", "losa", "pilar", "viga", "sobrecimiento")):
+        salida = VARIOS_SUGERIDOS_HORMIGON + salida
+    return [(n, u, p, (c if c is not None else (round(float(medida or 0), 2) or 1.0)))
+            for (n, u, p, c) in salida]
 
 
 def rendimiento_referencial(partida):
@@ -8017,13 +8119,20 @@ if option == "APU":
                 lote_utilidad = st.number_input("Utilidad (%)", min_value=0.0,
                                                 value=15.0, step=1.0, key="lote_utilidad")
 
+                _incluir_eq = st.checkbox(
+                    "Incluir equipos estimados por días de faena", value=False, key="lote_equipos",
+                    help="Calcula los días como medida ÷ rendimiento y agrega el equipo probable "
+                         "(betonera, andamio, placa). No aplica si compras hormigón premezclado.")
+                st.caption("Los subcontratos y los varios no se generan solos: dependen de cómo "
+                           "organices tu obra. Aparecen como sugerencias al abrir cada APU.")
                 if st.button(f"⚡ Generar los {len(persistente_apu)} APU", type="primary",
                              use_container_width=True, key="btn_generar_lote"):
                     generados, sin_medida = 0, []
                     for _clave, _bloque in persistente_apu.items():
                         try:
                             _apu = construir_apu_automatico(_bloque, lote_leyes, lote_herr,
-                                                            lote_gg, lote_utilidad)
+                                                            lote_gg, lote_utilidad,
+                                                            incluir_equipos=_incluir_eq)
                         except Exception:
                             import traceback
                             print("ERROR generando APU automático:", traceback.format_exc())
@@ -8178,6 +8287,40 @@ if option == "APU":
             return _filas, float(sum((f.get("Cantidad") or 0) * (f.get("Precio unitario") or 0)
                                      for f in _filas))
 
+        def _mostrar_sugerencias(sugerencias, clave_estado, key_prefix, nota=""):
+            """Botones para agregar insumos sugeridos. El usuario decide, no se rellena solo."""
+            if not sugerencias:
+                return
+            st.caption(f"💡 Sugerencias para esta partida{nota} — precios referenciales, ajústalos.")
+            _cols = st.columns(min(len(sugerencias), 3))
+            for _i, (_nom, _uni, _pre, _cant) in enumerate(sugerencias):
+                with _cols[_i % len(_cols)]:
+                    if st.button(f"➕ {_nom}  ·  {fmt_clp(_pre)}/{_uni}",
+                                 key=f"{key_prefix}_{_i}_{n}", use_container_width=True):
+                        _f = [f for f in st.session_state.get(clave_estado, [])
+                              if str(f.get("Descripción") or "").strip()]
+                        if not any(str(f.get("Descripción")) == _nom for f in _f):
+                            _f.append({"Descripción": _nom, "Unidad": _uni,
+                                       "Cantidad": float(_cant), "Precio unitario": int(_pre)})
+                            st.session_state[clave_estado] = _f
+                            st.session_state["apu_load_n"] += 1
+                            st.rerun()
+
+        _rend_actual = 0.0
+        for _f in st.session_state.get("apu_mo_data", []):
+            if (_f.get("Rendimiento (un/día)") or 0) > 0:
+                _rend_actual = float(_f["Rendimiento (un/día)"])
+                break
+        if not _rend_actual:
+            _rend_actual = rendimiento_referencial(st.session_state.get("apu_partida", ""))
+
+        _sug_eq = sugerencias_equipos(st.session_state.get("apu_partida", ""),
+                                      st.session_state.get("apu_cantidad", 0), _rend_actual)
+        _mostrar_sugerencias(
+            _sug_eq, "apu_eq_data", "sug_eq",
+            nota=(f" · {_sug_eq[0][3]:.2f} días de faena ({st.session_state.get('apu_cantidad', 0):.2f} ÷ "
+                  f"{_rend_actual:.2f} por día)" if _sug_eq else ""))
+
         _filas_eq, sub_equipos = _editor_simple("apu_eq_data", f"apu_eq_{n}", "Día, hora, C/U, global")
         if sub_equipos:
             st.info(f"Subtotal equipos y maquinarias: {fmt_clp(sub_equipos)}")
@@ -8236,6 +8379,10 @@ if option == "APU":
         # --- Subcontratos ---
         st.subheader("D. Subcontratos")
         st.caption("Faenas que van por fuera: eléctrico, gasfitería, techumbre, movimiento de tierra.")
+        _mostrar_sugerencias(
+            sugerencias_subcontratos(st.session_state.get("apu_partida", ""),
+                                     st.session_state.get("apu_cantidad", 0)),
+            "apu_sc_data", "sug_sc")
         _filas_sc, sub_subcon = _editor_simple("apu_sc_data", f"apu_sc_{n}", "m², ml, C/U, global")
         if sub_subcon:
             st.info(f"Subtotal subcontratos: {fmt_clp(sub_subcon)}")
@@ -8243,6 +8390,10 @@ if option == "APU":
         # --- Varios ---
         st.subheader("E. Varios")
         st.caption("Lo que no cabe en las otras secciones: permisos, ensayos, aseo, traslados puntuales.")
+        _mostrar_sugerencias(
+            sugerencias_varios(st.session_state.get("apu_partida", ""),
+                               st.session_state.get("apu_cantidad", 0)),
+            "apu_var_data", "sug_var")
         _filas_var, sub_varios = _editor_simple("apu_var_data", f"apu_var_{n}", "C/U, global")
         if sub_varios:
             st.info(f"Subtotal varios: {fmt_clp(sub_varios)}")
