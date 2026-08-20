@@ -608,7 +608,7 @@ def precio_referencial(material):
 
 
 # Mano de obra referencial NETA por unidad (CLP), SIN leyes sociales (esas se
-# suman aparte en el APU, ~28%). Calculada como costo de cuadrilla/día / rendimiento,
+# suman aparte, ~45%). Calculada como costo de cuadrilla/día / rendimiento,
 # con jornales y rendimientos de referencia para zona central de Chile (factor 1.0,
 # incluye Maule/Curicó). Son valores referenciales: ajustalos a tu obra.
 # Hormigones por m3, emplantillado/radier/terminaciones por m2, cierres/zocalos por ml.
@@ -7493,8 +7493,10 @@ if option == "APU":
         st.subheader("3. Recargos")
         rc1, rc2, rc3 = st.columns(3)
         with rc1:
-            pct_leyes = st.number_input("Leyes sociales (% sobre M.O.)", min_value=0.0, value=28.0, step=1.0, key="apu_leyes",
-                                        help="Costo del empleador (AFP no, pero sí SIS, cesantía, mutual, gratificación, vacaciones). En Chile ~25-30%.")
+            pct_leyes = st.number_input("Leyes sociales (% sobre M.O.)", min_value=0.0, value=45.0, step=1.0, key="apu_leyes",
+                                        help="Recargo sobre el sueldo base: gratificación, vacaciones y feriados, "
+                                             "imposiciones patronales, seguro de cesantía, mutual. En Chile se usa "
+                                             "entre 40% y 50%. Ajústalo a tu estructura de contratación.")
         with rc2:
             pct_herr = st.number_input("Herramientas (% sobre M.O.)", min_value=0.0, value=5.0, step=1.0, key="apu_herr")
         with rc3:
