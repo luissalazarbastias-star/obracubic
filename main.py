@@ -131,14 +131,91 @@ def _aviso_sync():
 
 
 def guardar_proyecto(usuario_id, nombre, datos):
+    """Crea el proyecto y devuelve su id (o None si falla).
+    El id se necesita para colgar de él los APU."""
     try:
-        supabase.table("proyectos").insert({
+        res = supabase.table("proyectos").insert({
             "usuario_id": usuario_id, "nombre": nombre, "datos": datos,
         }).execute()
+        if res.data:
+            return res.data[0].get("id")
+        return None
+    except Exception:
+        _aviso_sync()
+        return None
+
+
+# ============================
+# APU GUARDADOS (tabla public.apus, colgando de proyecto_id)
+# ============================
+
+def guardar_apu_db(usuario_id, proyecto_id, apu):
+    """Inserta o actualiza el APU de una partida dentro de un proyecto.
+    La clave es (proyecto_id, rubro, partida). Devuelve True/False."""
+    if not (usuario_id and proyecto_id and apu.get("partida")):
+        return False
+    try:
+        supabase.table("apus").upsert({
+            "usuario_id": usuario_id,
+            "proyecto_id": proyecto_id,
+            "rubro": apu.get("rubro") or "",
+            "partida": apu.get("partida"),
+            "unidad": apu.get("unidad"),
+            "cantidad": float(apu.get("cantidad") or 0),
+            "precio_unitario": float(apu.get("precio_unitario") or 0),
+            "total": float(apu.get("total") or 0),
+            "datos": apu,
+            "revisado": bool(apu.get("revisado")),
+            "actualizado_en": "now()",
+        }, on_conflict="proyecto_id,rubro,partida").execute()
         return True
     except Exception:
         _aviso_sync()
         return False
+
+
+def cargar_apus_db(proyecto_id):
+    """Devuelve {"rubro||partida": apu} de un proyecto. Dict vacío si falla."""
+    if not proyecto_id:
+        return {}
+    try:
+        res = supabase.table("apus").select("rubro, partida, datos, revisado") \
+            .eq("proyecto_id", proyecto_id).execute()
+        salida = {}
+        for fila in (res.data or []):
+            apu = fila.get("datos") or {}
+            apu["revisado"] = fila.get("revisado", False)
+            apu.setdefault("rubro", fila.get("rubro", ""))
+            apu.setdefault("partida", fila.get("partida", ""))
+            salida[f"{fila.get('rubro','')}||{fila.get('partida','')}"] = apu
+        return salida
+    except Exception:
+        _aviso_sync()
+        return {}
+
+
+def eliminar_apu_db(proyecto_id, rubro, partida):
+    try:
+        supabase.table("apus").delete().eq("proyecto_id", proyecto_id) \
+            .eq("rubro", rubro or "").eq("partida", partida).execute()
+        return True
+    except Exception:
+        _aviso_sync()
+        return False
+
+
+def sincronizar_apus(usuario_id, proyecto_id):
+    """Sube a la nube los APU de la sesión y baja los que falten.
+    Se llama al guardar/abrir un proyecto."""
+    if not (usuario_id and proyecto_id):
+        return
+    for apu in st.session_state.get("apus_guardados", {}).values():
+        guardar_apu_db(usuario_id, proyecto_id, apu)
+    remotos = cargar_apus_db(proyecto_id)
+    if remotos:
+        st.session_state.setdefault("apus_guardados", {})
+        for clave, apu in remotos.items():
+            st.session_state["apus_guardados"].setdefault(clave, apu)
 
 def cargar_proyecto(proyecto_id):
     try:
@@ -516,7 +593,9 @@ def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0,
     return {
         "rubro": rubro, "partida": partida, "unidad": uni_med, "cantidad": medida,
         "materiales": materiales, "mano_obra": mano_obra,
+        "equipos": [], "subcontratos": [], "varios": [],
         "sub_mat": sub_mat, "sub_mo": sub_mo,
+        "sub_equipos": 0.0, "sub_subcon": 0.0, "sub_varios": 0.0,
         "leyes": monto_leyes, "herr": monto_herr,
         "pct_leyes": pct_leyes, "pct_herr": pct_herr,
         "pct_gg": pct_gg, "pct_utilidad": pct_utilidad, "pct_ggu": pct_gg + pct_utilidad,
@@ -1650,9 +1729,9 @@ def generar_excel_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_u
     return buf
 
 
-def generar_pdf_apu(datos_apu, datos_usuario=None):
-    """Genera el PDF del Análisis de Precios Unitarios de una partida. Pro Élite.
-    Devuelve un BytesIO."""
+def _story_apu(datos_apu, datos_usuario=None):
+    """Construye los elementos del APU de UNA partida (sin armar el documento).
+    Separado de generar_pdf_apu para poder concatenar varios APU en un solo PDF."""
     import io
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.units import cm
@@ -1687,10 +1766,6 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
         """Convierte ² y ³ a superíndice válido en reportlab."""
         return str(texto).replace("²", "<super>2</super>").replace("³", "<super>3</super>")
 
-    buf = io.BytesIO()
-    doc = SimpleDocTemplate(buf, pagesize=A4, leftMargin=2 * cm, rightMargin=2 * cm,
-                            topMargin=1.6 * cm, bottomMargin=1.6 * cm,
-                            title="ObraCubic - APU", author="ObraCubic")
     S = []
     du = datos_usuario or {}
     S.append(Paragraph(du.get("empresa") or "ObraCubic", h_titulo))
@@ -1734,12 +1809,31 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
         S.append(t)
 
     # Materiales
-    filas_mat = [[m.get("Descripción", ""), m.get("Unidad", ""),
-                  f"{m.get('Cantidad', 0):.2f}", clp(m.get("Precio unitario", 0)),
-                  clp(m.get("Cantidad", 0) * m.get("Precio unitario", 0))]
-                 for m in datos_apu.get("materiales", []) if m.get("Descripción")]
-    tabla("1. Materiales", filas_mat, ["Descripción", "Unidad", "Cantidad", "P. unitario", "Subtotal"])
+    _med = float(datos_apu.get("cantidad") or 0)
+    _uni_part = datos_apu.get("unidad") or "un"
+
+    def _por_unidad(c):
+        """Cantidad por 1 unidad de obra — es lo que revisa un ITO."""
+        return f"{(float(c or 0) / _med):.4f}".rstrip("0").rstrip(".") if _med > 0 else "—"
+
+    _ANCHOS5 = [5.2 * cm, 1.6 * cm, 2.1 * cm, 2.4 * cm, 2.6 * cm, 3.0 * cm]
+    _CAB5 = ["Descripción", "Unidad", "Cantidad", f"Por {sup(_uni_part)}", "P. unitario", "Subtotal"]
+
+    def _filas_seccion(clave):
+        return [[m.get("Descripción", ""), m.get("Unidad", ""),
+                 f"{m.get('Cantidad', 0):.2f}", _por_unidad(m.get("Cantidad", 0)),
+                 clp(m.get("Precio unitario", 0)),
+                 clp((m.get("Cantidad", 0) or 0) * (m.get("Precio unitario", 0) or 0))]
+                for m in datos_apu.get(clave, []) if m.get("Descripción")]
+
+    filas_mat = _filas_seccion("materiales")
+    tabla("A. Materiales", filas_mat, _CAB5, anchos=_ANCHOS5)
     S.append(Paragraph(f"Subtotal materiales: <b>{clp(datos_apu.get('sub_mat', 0))}</b>", h_meta))
+
+    filas_eq = _filas_seccion("equipos")
+    if filas_eq:
+        tabla("B. Equipos y maquinarias", filas_eq, _CAB5, anchos=_ANCHOS5)
+        S.append(Paragraph(f"Subtotal equipos: <b>{clp(datos_apu.get('sub_equipos', 0))}</b>", h_meta))
 
     # Mano de obra
     def _rend_txt(m):
@@ -1756,7 +1850,7 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
                  clp(m.get("Precio unitario", 0)),
                  clp((m.get("Cantidad", 0) or 0) * (m.get("Precio unitario", 0) or 0))]
                 for m in datos_apu.get("mano_obra", []) if m.get("Descripción")]
-    tabla("2. Mano de obra", filas_mo,
+    tabla("C. Mano de obra", filas_mo,
           ["Descripción", "Unidad", "Rendimiento", "Cuadrilla", "Cantidad", "P. unitario", "Subtotal"],
           anchos=[4.0 * cm, 1.5 * cm, 2.5 * cm, 2.5 * cm, 1.9 * cm, 2.2 * cm, 2.3 * cm])
     S.append(Paragraph(f"Subtotal mano de obra: <b>{clp(datos_apu.get('sub_mo', 0))}</b>", h_meta))
@@ -1765,15 +1859,29 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
             "Precio unitario de mano de obra = costo de cuadrilla por jornada ÷ rendimiento.",
             ParagraphStyle("nota", parent=h_meta, fontSize=7.5, textColor=colors.HexColor("#888888"))))
 
+    filas_sc = _filas_seccion("subcontratos")
+    if filas_sc:
+        tabla("D. Subcontratos", filas_sc, _CAB5, anchos=_ANCHOS5)
+        S.append(Paragraph(f"Subtotal subcontratos: <b>{clp(datos_apu.get('sub_subcon', 0))}</b>", h_meta))
+
+    filas_var = _filas_seccion("varios")
+    if filas_var:
+        tabla("E. Varios", filas_var, _CAB5, anchos=_ANCHOS5)
+        S.append(Paragraph(f"Subtotal varios: <b>{clp(datos_apu.get('sub_varios', 0))}</b>", h_meta))
+
     # Recargos y totales
-    S.append(Paragraph("3. Recargos y totales", h_sec))
+    S.append(Paragraph("Recargos y totales", h_sec))
     res = [
         (f"Leyes sociales ({datos_apu.get('pct_leyes', 0):.0f}% s/ mano de obra)",
          clp(datos_apu.get("leyes", 0))),
         (f"Herramientas ({datos_apu.get('pct_herr', 0):.0f}% s/ mano de obra)",
          clp(datos_apu.get("herr", 0))),
-        ("Costo directo", clp(datos_apu.get("costo_directo", 0))),
     ]
+    if datos_apu.get("sub_subcon"):
+        res.append(("Subcontratos", clp(datos_apu.get("sub_subcon", 0))))
+    if datos_apu.get("sub_varios"):
+        res.append(("Varios", clp(datos_apu.get("sub_varios", 0))))
+    res.append(("Costo directo", clp(datos_apu.get("costo_directo", 0))))
     if "gg" in datos_apu or "utilidad" in datos_apu:
         res += [
             (f"Gastos generales ({datos_apu.get('pct_gg', 0):.0f}% s/ costo directo)",
@@ -1808,7 +1916,21 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
     S.append(Spacer(1, 10))
     S.append(Paragraph("Valores netos (sin IVA). Estimación referencial generada con ObraCubic.",
                        ParagraphStyle("pie", parent=h_meta, fontSize=7.5, textColor=colors.HexColor("#888888"))))
-    doc.build(S)
+    return S
+
+
+def _doc_apu(buf):
+    """Documento A4 con los márgenes que usan los APU."""
+    from reportlab.lib.pagesizes import A4
+    return SimpleDocTemplate(buf, pagesize=A4, leftMargin=2 * cm, rightMargin=2 * cm,
+                             topMargin=1.6 * cm, bottomMargin=1.6 * cm,
+                             title="ObraCubic - APU", author="ObraCubic")
+
+
+def generar_pdf_apu(datos_apu, datos_usuario=None):
+    """PDF del Análisis de Precios Unitarios de una partida. Devuelve un BytesIO."""
+    buf = io.BytesIO()
+    _doc_apu(buf).build(_story_apu(datos_apu, datos_usuario))
     buf.seek(0)
     return buf
 
@@ -1854,25 +1976,34 @@ def _medida_de_partida(rubro, partida):
     return cantidad, (unidad or "gl")
 
 
-def calcular_costo_partida(sub_mat, sub_mo, pct_leyes=0.0, pct_herr=0.0):
+def calcular_costo_partida(sub_mat, sub_mo, pct_leyes=0.0, pct_herr=0.0,
+                           sub_equipos=0.0, sub_subcon=0.0, sub_varios=0.0):
     """Motor único de costo directo de una partida.
 
     Lo usan tanto el APU como el presupuesto, para que la misma partida no dé
     dos números distintos según por dónde se calcule.
 
-    Devuelve un dict con materiales, mano de obra, leyes sociales, herramientas
-    y el costo directo (que incluye los cuatro).
+    Estructura de cinco secciones, como manda el formato de propuesta:
+        A materiales · B equipos y maquinarias · C mano de obra
+        (+ leyes sociales y herramientas) · D subcontratos · E varios
     """
     sub_mat = float(sub_mat or 0)
     sub_mo = float(sub_mo or 0)
+    sub_equipos = float(sub_equipos or 0)
+    sub_subcon = float(sub_subcon or 0)
+    sub_varios = float(sub_varios or 0)
     leyes = sub_mo * (float(pct_leyes or 0) / 100)
     herr = sub_mo * (float(pct_herr or 0) / 100)
     return {
         "materiales": sub_mat,
+        "equipos": sub_equipos,
         "mano_obra": sub_mo,
         "leyes": leyes,
         "herramientas": herr,
-        "costo_directo": sub_mat + sub_mo + leyes + herr,
+        "subcontratos": sub_subcon,
+        "varios": sub_varios,
+        "costo_directo": (sub_mat + sub_equipos + sub_mo + leyes + herr
+                          + sub_subcon + sub_varios),
     }
 
 
@@ -1944,7 +2075,9 @@ def calcular_presupuesto(datos_pres, apus=None):
             # Costo directo real, tomado del APU de la partida
             costos = calcular_costo_partida(
                 apu.get("sub_mat", 0), apu.get("sub_mo", 0),
-                apu.get("pct_leyes", 0), apu.get("pct_herr", 0))
+                apu.get("pct_leyes", 0), apu.get("pct_herr", 0),
+                apu.get("sub_equipos", 0), apu.get("sub_subcon", 0),
+                apu.get("sub_varios", 0))
             cantidad = float(apu.get("cantidad") or 0)
             unidad = apu.get("unidad") or ""
             origen = "APU"
@@ -1974,6 +2107,8 @@ def calcular_presupuesto(datos_pres, apus=None):
             "origen": origen, "detalle": detalle,
             "materiales": costos["materiales"], "mano_obra": costos["mano_obra"],
             "leyes": costos["leyes"], "herramientas": costos["herramientas"],
+            "equipos": costos["equipos"], "subcontratos": costos["subcontratos"],
+            "varios": costos["varios"],
             "total": costos["costo_directo"],
             "pu": (costos["costo_directo"] / cantidad) if cantidad else costos["costo_directo"],
         })
@@ -1990,6 +2125,9 @@ def calcular_presupuesto(datos_pres, apus=None):
         "mano_obra": sum(p["mano_obra"] for c in capitulos for p in c["partidas"]),
         "leyes": sum(p["leyes"] for c in capitulos for p in c["partidas"]),
         "herramientas": sum(p["herramientas"] for c in capitulos for p in c["partidas"]),
+        "equipos": sum(p.get("equipos", 0) for c in capitulos for p in c["partidas"]),
+        "subcontratos": sum(p.get("subcontratos", 0) for c in capitulos for p in c["partidas"]),
+        "varios": sum(p.get("varios", 0) for c in capitulos for p in c["partidas"]),
         "gg_pct": pct_gg, "utilidad_pct": pct_utilidad,
         "pct_leyes": pct_leyes, "pct_herr": pct_herr,
         "con_apu": sum(1 for c in capitulos for p in c["partidas"] if p["origen"] == "APU"),
@@ -2002,6 +2140,104 @@ def construir_itemizado(datos_pres):
     """Compatibilidad: devuelve (capitulos, costo_directo) como antes del refactor."""
     capitulos, tot = calcular_presupuesto(datos_pres)
     return capitulos, tot["costo_directo"]
+
+
+def generar_pdf_apus_todos(apus, nombre_proyecto=None, datos_usuario=None):
+    """Un solo PDF con todos los APU del proyecto: carátula con el resumen de
+    precios unitarios y después cada análisis en su propia página.
+
+    apus: dict {"rubro||partida": apu} tal como queda en apus_guardados.
+    """
+    from reportlab.lib.pagesizes import A4
+    from reportlab.platypus import PageBreak
+
+    lista = [a for a in (apus or {}).values() if a.get("partida")]
+    if not lista:
+        raise ValueError("No hay APU para exportar")
+    lista.sort(key=lambda a: ((a.get("rubro") or ""), (a.get("partida") or "")))
+
+    # --- Carátula: resumen de precios unitarios ---
+    est = getSampleStyleSheet()
+    h_tit = ParagraphStyle("t2", parent=est["Title"], fontName="Helvetica-Bold",
+                           fontSize=20, textColor=NARANJA, alignment=0, spaceAfter=2)
+    h_met = ParagraphStyle("m2", parent=est["Normal"], fontName="Helvetica",
+                           fontSize=9, textColor=colors.HexColor("#1E1E1E"), leading=13)
+    cel = ParagraphStyle("c2", parent=est["Normal"], fontSize=8.5, leading=11)
+    cel_b = ParagraphStyle("cb2", parent=cel, fontName="Helvetica-Bold", textColor=colors.white)
+    cel_d = ParagraphStyle("cd2", parent=cel, alignment=2)
+
+    def _clp2(v):
+        try:
+            return "$" + f"{int(round(v)):,}".replace(",", ".")
+        except Exception:
+            return "$0"
+
+    def _sup2(t):
+        return str(t).replace("²", "<super>2</super>").replace("³", "<super>3</super>")
+
+    du = datos_usuario or {}
+    S = [Paragraph(du.get("empresa") or "ObraCubic", h_tit)]
+    _ln = [x for x in [f"RUT: {du['rut']}" if du.get("rut") else None,
+                       du.get("telefono"), du.get("email")] if x]
+    if _ln:
+        S.append(Paragraph("  ·  ".join(_ln), h_met))
+    S.append(Paragraph("Análisis de Precios Unitarios", ParagraphStyle(
+        "x2", parent=h_met, fontName="Helvetica-Bold", fontSize=11)))
+    from datetime import datetime as _dt2
+    S.append(Paragraph(f"Proyecto: <b>{nombre_proyecto or 'Sin nombre'}</b>  ·  "
+                       f"{len(lista)} partidas  ·  Fecha: {_dt2.now().strftime('%d/%m/%Y')}", h_met))
+    S.append(Spacer(1, 4))
+    S.append(HRFlowable(width="100%", thickness=2, color=NARANJA, spaceAfter=10))
+
+    filas = [[Paragraph(h, cel_b) for h in
+              ["Ítem", "Partida", "Un.", "Cantidad", "P. Unitario", "Total"]]]
+    cmds = [("BACKGROUND", (0, 0), (-1, 0), NARANJA),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#DDDDDD")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4), ("BOTTOMPADDING", (0, 0), (-1, -1), 4)]
+    total_gen = 0
+    for i, a in enumerate(lista, start=1):
+        total_gen += float(a.get("total") or 0)
+        _rev = "" if a.get("revisado") else " <font size=6 color='#CC6600'>(sin revisar)</font>"
+        filas.append([
+            Paragraph(str(i), cel),
+            Paragraph((a.get("partida") or "") + _rev, cel),
+            Paragraph(_sup2(a.get("unidad") or "gl"), cel),
+            Paragraph(f"{float(a.get('cantidad') or 0):.2f}", cel_d),
+            Paragraph(_clp2(a.get("precio_unitario") or 0), cel_d),
+            Paragraph(_clp2(a.get("total") or 0), cel_d),
+        ])
+        if i % 2 == 0:
+            cmds.append(("BACKGROUND", (0, i), (-1, i), colors.HexColor("#FAFAFA")))
+    filas.append([Paragraph("", cel), Paragraph("TOTAL", cel_b), Paragraph("", cel),
+                  Paragraph("", cel), Paragraph("", cel), Paragraph(_clp2(total_gen), cel_b)])
+    cmds.append(("BACKGROUND", (0, len(filas) - 1), (-1, len(filas) - 1), NARANJA))
+    t = Table(filas, colWidths=[1.2 * cm, 7.0 * cm, 1.4 * cm, 2.2 * cm, 2.6 * cm, 2.6 * cm],
+              repeatRows=1)
+    t.setStyle(TableStyle(cmds))
+    S.append(t)
+    _sin = sum(1 for a in lista if not a.get("revisado"))
+    if _sin:
+        S.append(Spacer(1, 8))
+        S.append(Paragraph(
+            f"{_sin} de {len(lista)} análisis usan precios y rendimientos referenciales "
+            "y no han sido revisados.",
+            ParagraphStyle("w2", parent=h_met, fontSize=7.5, textColor=colors.HexColor("#CC6600"))))
+    # --- Carátula + un APU por página, todo en un solo documento ---
+    for a in lista:
+        try:
+            partes = _story_apu(a, datos_usuario)
+        except Exception:
+            import traceback
+            print("ERROR en APU del lote:", traceback.format_exc())
+            continue
+        S.append(PageBreak())
+        S.extend(partes)
+
+    salida = io.BytesIO()
+    _doc_apu(salida).build(S)
+    salida.seek(0)
+    return salida
 
 
 def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usuario=None, detallado=False):
@@ -2227,6 +2463,10 @@ if "ir_a_cubicacion" not in st.session_state:
     st.session_state["ir_a_cubicacion"] = False
 if "proyecto_creado" not in st.session_state:
     st.session_state["proyecto_creado"] = False
+if "proyecto_id" not in st.session_state:
+    st.session_state["proyecto_id"] = None
+if "apus_guardados" not in st.session_state:
+    st.session_state["apus_guardados"] = {}
 if "proyecto" not in st.session_state:
     st.session_state["proyecto"] = {}
 if "mostrar_proyecto" not in st.session_state:
@@ -2579,8 +2819,15 @@ if st.session_state.get("vista_cuenta"):
                     else:
                         try:
                             datos = capturar_cubicacion()
-                            if guardar_proyecto(usuario["id"], nombre_guardar.strip(), datos):
-                                st.success("¡Proyecto guardado!")
+                            _pid = guardar_proyecto(usuario["id"], nombre_guardar.strip(), datos)
+                            if _pid:
+                                st.session_state["proyecto_id"] = _pid
+                                _n_apus = len(st.session_state.get("apus_guardados", {}))
+                                sincronizar_apus(usuario["id"], _pid)
+                                st.success(
+                                    "¡Proyecto guardado!"
+                                    + (f" Se guardaron también {_n_apus} APU." if _n_apus else "")
+                                )
                                 st.rerun()
                         except Exception:
                             st.error("No se pudo guardar el proyecto. Intenta de nuevo.")
@@ -2618,6 +2865,9 @@ if st.session_state.get("vista_cuenta"):
                     datos = cargar_proyecto(proy_sel["id"])
                     for k, v in datos.items():
                         st.session_state[k] = v
+                    st.session_state["proyecto_id"] = proy_sel["id"]
+                    # Los APU del proyecto reemplazan a los de la sesión anterior
+                    st.session_state["apus_guardados"] = cargar_apus_db(proy_sel["id"])
                     st.session_state["_proyecto_cargado"] = True
                     st.session_state["_goto"] = "Cubicacion"
                     st.session_state["vista_cuenta"] = False
@@ -2627,7 +2877,10 @@ if st.session_state.get("vista_cuenta"):
 
             if elim_click and proy_sel:
                 try:
-                    eliminar_proyecto(proy_sel["id"])
+                    eliminar_proyecto(proy_sel["id"])   # los APU caen por ON DELETE CASCADE
+                    if st.session_state.get("proyecto_id") == proy_sel["id"]:
+                        st.session_state["proyecto_id"] = None
+                        st.session_state["apus_guardados"] = {}
                     st.rerun()
                 except Exception:
                     st.error("No se pudo eliminar.")
@@ -3192,8 +3445,10 @@ if option == "Crear Proyecto":
                 "profesional": profesional,
                 "partidas": partidas_seleccionadas,
             }
-            # Limpiar materiales acumulados del proyecto anterior
+            # Limpiar lo acumulado del proyecto anterior
             st.session_state["materiales_persistente"] = {}
+            st.session_state["apus_guardados"] = {}
+            st.session_state["proyecto_id"] = None
             st.rerun()
 
     # --- Expander del proyecto creado ---
@@ -7747,7 +8002,7 @@ if option == "APU":
                 st.caption(
                     f"Arma un APU para cada una de las **{len(persistente_apu)} partidas cubicadas**, "
                     "con precios y rendimientos referenciales. Quedan marcados *sin revisar* "
-                    "hasta que los abras y ajustes."
+                    "hasta que los abras y ajustes. Duran mientras la sesión esté abierta."
                 )
                 gt1, gt2, gt3 = st.columns(3)
                 with gt1:
@@ -7781,7 +8036,12 @@ if option == "APU":
                         generados += 1
                         if not _apu.get("cantidad"):
                             sin_medida.append(_apu.get("partida", _clave))
-                    st.success(f"Se generaron {generados} APU. Revísalos antes de usarlos.")
+                    _pid_lote = st.session_state.get("proyecto_id")
+                    if _pid_lote and usuario:
+                        sincronizar_apus(usuario["id"], _pid_lote)
+                    st.success(f"Se generaron {generados} APU. Revísalos antes de usarlos."
+                               + ("" if _pid_lote else
+                                  " Guarda el proyecto para conservarlos."))
                     if sin_medida:
                         st.warning("Sin medida detectada (precio unitario en 0): " + ", ".join(sin_medida))
                     st.rerun()
@@ -7790,7 +8050,35 @@ if option == "APU":
         _apus = st.session_state.get("apus_guardados", {})
         if _apus:
             _pend = sum(1 for a in _apus.values() if not a.get("revisado"))
-            with st.expander(f"📚 APU del proyecto ({len(_apus)}) · {_pend} sin revisar", expanded=True):
+            _pid_lib = st.session_state.get("proyecto_id")
+            _titulo_lib = "📚 APU del proyecto" if _pid_lib else "📚 APU de esta sesión"
+            with st.expander(f"{_titulo_lib} ({len(_apus)}) · {_pend} sin revisar", expanded=True):
+                if st.button(f"📄 Exportar los {len(_apus)} APU en un solo PDF",
+                             type="primary", use_container_width=True, key="btn_pdf_todos_apus"):
+                    try:
+                        _pdf_todos = generar_pdf_apus_todos(
+                            _apus,
+                            nombre_proyecto=st.session_state.get("proyecto", {}).get("nombre"),
+                            datos_usuario=datos_usuario_pdf(),
+                        )
+                        _nom = f"APU_{st.session_state.get('proyecto', {}).get('nombre') or 'proyecto'}.pdf"
+                        st.download_button(
+                            "⬇️ Descargar el documento de APU", data=_pdf_todos,
+                            file_name=_nom.replace(" ", "_"), mime="application/pdf",
+                            use_container_width=True,
+                        )
+                    except Exception:
+                        import traceback
+                        print("ERROR generando PDF de todos los APU:", traceback.format_exc())
+                        st.error("No se pudo generar el documento. Intenta de nuevo.")
+
+                if _pid_lib:
+                    st.success("☁️ Guardados en la nube: al abrir este proyecto vuelven a aparecer.")
+                else:
+                    st.warning(
+                        "⏳ **Aún no están en la nube.** Guarda el proyecto en *Mis proyectos* "
+                        "para que estos APU se conserven; si cierras la sesión ahora, se pierden."
+                    )
                 st.caption(
                     "⚠️ Los APU *sin revisar* usan precios y rendimientos referenciales de zona "
                     "central. **No los envíes a un cliente sin ajustarlos** a tus proveedores y "
@@ -7815,6 +8103,9 @@ if option == "APU":
                                          use_container_width=True):
                                 st.session_state["apu_mat_data"] = _a.get("materiales", [])
                                 st.session_state["apu_mo_data"] = _a.get("mano_obra", [])
+                                st.session_state["apu_eq_data"] = _a.get("equipos", [])
+                                st.session_state["apu_sc_data"] = _a.get("subcontratos", [])
+                                st.session_state["apu_var_data"] = _a.get("varios", [])
                                 st.session_state["apu_partida"] = _a.get("partida", "")
                                 st.session_state["apu_unidad"] = _a.get("unidad", "")
                                 st.session_state["apu_cantidad"] = float(_a.get("cantidad") or 0)
@@ -7828,6 +8119,9 @@ if option == "APU":
                             if st.button("🗑️", key=f"del_apu_{_clave}".replace(" ", "_"),
                                          use_container_width=True):
                                 st.session_state["apus_guardados"].pop(_clave, None)
+                                if _pid_lib:
+                                    eliminar_apu_db(_pid_lib, _a.get("rubro", ""),
+                                                    _a.get("partida", ""))
                                 st.rerun()
 
         # --- Datos de la partida ---
@@ -7844,7 +8138,7 @@ if option == "APU":
         n = st.session_state["apu_load_n"]
 
         # --- Materiales (cantidades totales de la partida) ---
-        st.subheader("1. Materiales")
+        st.subheader("A. Materiales")
         df_mat = pd.DataFrame(st.session_state.get("apu_mat_data",
                               [{"Descripción": "", "Unidad": "", "Cantidad": 0.0, "Precio unitario": 0}]))
         df_mat = st.data_editor(
@@ -7858,8 +8152,38 @@ if option == "APU":
         sub_mat = float((df_mat["Cantidad"].fillna(0) * df_mat["Precio unitario"].fillna(0)).sum())
         st.info(f"Subtotal materiales: {fmt_clp(sub_mat)}")
 
+        # --- Equipos y maquinarias ---
+        st.subheader("B. Equipos y maquinarias")
+        st.caption("Arriendo de betonera, andamios, placa compactadora, fletes. Deja la tabla vacía si no aplica.")
+        _COLS_SIMPLE = ["Descripción", "Unidad", "Cantidad", "Precio unitario"]
+
+        def _editor_simple(clave_estado, key_widget, ayuda_unidad):
+            """Tabla simple Descripción/Unidad/Cantidad/Precio para las secciones B, D y E."""
+            _df = pd.DataFrame(st.session_state.get(clave_estado,
+                               [{c: ("" if c in ("Descripción", "Unidad") else 0) for c in _COLS_SIMPLE}]))
+            for _c in _COLS_SIMPLE:
+                if _c not in _df.columns:
+                    _df[_c] = "" if _c in ("Descripción", "Unidad") else 0
+            _df = _df[_COLS_SIMPLE]
+            _df = st.data_editor(
+                _df, num_rows="dynamic", use_container_width=True, key=key_widget,
+                column_config={
+                    "Unidad": st.column_config.TextColumn(help=ayuda_unidad),
+                    "Cantidad": st.column_config.NumberColumn(format="%.2f"),
+                    "Precio unitario": st.column_config.NumberColumn(format="%d", help="Neto, sin IVA"),
+                },
+            )
+            _filas = _df.to_dict("records")
+            st.session_state[clave_estado] = _filas
+            return _filas, float(sum((f.get("Cantidad") or 0) * (f.get("Precio unitario") or 0)
+                                     for f in _filas))
+
+        _filas_eq, sub_equipos = _editor_simple("apu_eq_data", f"apu_eq_{n}", "Día, hora, C/U, global")
+        if sub_equipos:
+            st.info(f"Subtotal equipos y maquinarias: {fmt_clp(sub_equipos)}")
+
         # --- Mano de obra (total de la partida) ---
-        st.subheader("2. Mano de obra")
+        st.subheader("C. Mano de obra")
         st.caption(
             "Si indicas **rendimiento** (cuánto avanza la cuadrilla por jornada) y el "
             "**costo de cuadrilla/día**, el precio unitario se calcula solo: "
@@ -7909,8 +8233,22 @@ if option == "APU":
             )
         st.info(f"Subtotal mano de obra: {fmt_clp(sub_mo)}")
 
+        # --- Subcontratos ---
+        st.subheader("D. Subcontratos")
+        st.caption("Faenas que van por fuera: eléctrico, gasfitería, techumbre, movimiento de tierra.")
+        _filas_sc, sub_subcon = _editor_simple("apu_sc_data", f"apu_sc_{n}", "m², ml, C/U, global")
+        if sub_subcon:
+            st.info(f"Subtotal subcontratos: {fmt_clp(sub_subcon)}")
+
+        # --- Varios ---
+        st.subheader("E. Varios")
+        st.caption("Lo que no cabe en las otras secciones: permisos, ensayos, aseo, traslados puntuales.")
+        _filas_var, sub_varios = _editor_simple("apu_var_data", f"apu_var_{n}", "C/U, global")
+        if sub_varios:
+            st.info(f"Subtotal varios: {fmt_clp(sub_varios)}")
+
         # --- Porcentajes ---
-        st.subheader("3. Recargos")
+        st.subheader("Recargos")
         rc1, rc2, rc3 = st.columns(3)
         with rc1:
             pct_leyes = st.number_input("Leyes sociales (% sobre M.O.)", min_value=0.0, value=45.0, step=1.0, key="apu_leyes",
@@ -7933,7 +8271,8 @@ if option == "APU":
         pct_ggu = pct_gg_apu + pct_util_apu
 
         # Motor único: el mismo cálculo que usa el presupuesto
-        _c = calcular_costo_partida(sub_mat, sub_mo, pct_leyes, pct_herr)
+        _c = calcular_costo_partida(sub_mat, sub_mo, pct_leyes, pct_herr,
+                                    sub_equipos, sub_subcon, sub_varios)
         monto_leyes = _c["leyes"]
         monto_herr = _c["herramientas"]
         costo_directo = _c["costo_directo"]
@@ -7948,10 +8287,16 @@ if option == "APU":
         st.write("---")
         st.subheader("Resultado")
         with st.container(border=True):
-            st.markdown(f"Materiales: **{fmt_clp(sub_mat)}**")
-            st.markdown(f"Mano de obra: **{fmt_clp(sub_mo)}**")
+            st.markdown(f"A. Materiales: **{fmt_clp(sub_mat)}**")
+            if sub_equipos:
+                st.markdown(f"B. Equipos y maquinarias: **{fmt_clp(sub_equipos)}**")
+            st.markdown(f"C. Mano de obra: **{fmt_clp(sub_mo)}**")
             st.markdown(f"Leyes sociales ({pct_leyes:.0f}%): **{fmt_clp(monto_leyes)}**")
             st.markdown(f"Herramientas ({pct_herr:.0f}%): **{fmt_clp(monto_herr)}**")
+            if sub_subcon:
+                st.markdown(f"D. Subcontratos: **{fmt_clp(sub_subcon)}**")
+            if sub_varios:
+                st.markdown(f"E. Varios: **{fmt_clp(sub_varios)}**")
             st.markdown(f"Costo directo: **{fmt_clp(costo_directo)}**")
             st.markdown(f"Gastos generales ({pct_gg_apu:.0f}%): **{fmt_clp(monto_gg_apu)}**")
             st.markdown(f"Utilidad ({pct_util_apu:.0f}%): **{fmt_clp(monto_util_apu)}**")
@@ -7975,6 +8320,7 @@ if option == "APU":
         # --- Guardar el APU en el proyecto (queda marcado como revisado) ---
         _cg1, _cg2 = st.columns(2)
         with _cg1:
+            _pid_apu = st.session_state.get("proyecto_id")
             if st.button("💾 Guardar APU en el proyecto", type="primary",
                          use_container_width=True, key="btn_guardar_apu"):
                 if not (apu_partida or "").strip():
@@ -7992,7 +8338,12 @@ if option == "APU":
                         "unidad": apu_unidad, "cantidad": apu_cantidad,
                         "materiales": st.session_state.get("apu_mat_data", []),
                         "mano_obra": st.session_state.get("apu_mo_data", []),
+                        "equipos": st.session_state.get("apu_eq_data", []),
+                        "subcontratos": st.session_state.get("apu_sc_data", []),
+                        "varios": st.session_state.get("apu_var_data", []),
                         "sub_mat": sub_mat, "sub_mo": sub_mo,
+                        "sub_equipos": sub_equipos, "sub_subcon": sub_subcon,
+                        "sub_varios": sub_varios,
                         "leyes": monto_leyes, "herr": monto_herr,
                         "pct_leyes": pct_leyes, "pct_herr": pct_herr, "pct_ggu": pct_ggu,
                         "pct_gg": pct_gg_apu, "pct_utilidad": pct_util_apu,
@@ -8001,7 +8352,16 @@ if option == "APU":
                         "total": total_partida, "precio_unitario": precio_unitario,
                         "revisado": True,
                     }
-                    st.success(f"APU de «{apu_partida}» guardado y marcado como revisado.")
+                    if _pid_apu and usuario:
+                        if guardar_apu_db(usuario["id"], _pid_apu,
+                                          st.session_state["apus_guardados"][_clave_g]):
+                            st.success(f"APU de «{apu_partida}» guardado en el proyecto.")
+                        else:
+                            st.warning(f"APU de «{apu_partida}» marcado como revisado, pero no se "
+                                       "pudo subir a la nube. Revisa tu conexión.")
+                    else:
+                        st.success(f"APU de «{apu_partida}» marcado como revisado.")
+                        st.info("💡 Guarda el proyecto para que este APU quede en la nube.")
                     st.rerun()
 
         # --- Exportar APU a PDF ---
@@ -8013,7 +8373,12 @@ if option == "APU":
                     "partida": apu_partida, "unidad": apu_unidad, "cantidad": apu_cantidad,
                     "materiales": st.session_state.get("apu_mat_data", []),
                     "mano_obra": st.session_state.get("apu_mo_data", []),
+                    "equipos": st.session_state.get("apu_eq_data", []),
+                    "subcontratos": st.session_state.get("apu_sc_data", []),
+                    "varios": st.session_state.get("apu_var_data", []),
                     "sub_mat": sub_mat, "sub_mo": sub_mo,
+                    "sub_equipos": sub_equipos, "sub_subcon": sub_subcon,
+                    "sub_varios": sub_varios,
                     "leyes": monto_leyes, "herr": monto_herr,
                     "pct_leyes": pct_leyes, "pct_herr": pct_herr,
                     "pct_gg": pct_gg_apu, "pct_utilidad": pct_util_apu,
@@ -8395,4 +8760,4 @@ if option == "Planes":
     st.caption("Si el botón no abre tu correo, escríbenos manualmente a contacto.obracubic@gmail.com")
 
     if _plan_user == "sin_cuenta":
-        st.caption("Crea una cuenta gratis para empezar a usar ObraCubic.")
+        st.caption("Crea una cuenta gratis para empezar a usar ObraCubic.").
