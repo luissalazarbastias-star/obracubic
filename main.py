@@ -1645,17 +1645,123 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
     return buf
 
 
-def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usuario=None, detallado=False):
-    """Genera un PDF del presupuesto con desglose, IVA y total.
+# ============================
+# PRESUPUESTO ITEMIZADO — helpers
+# ============================
 
-    detallado=True  -> tabla por material (precio y subtotal de cada material).
-    detallado=False -> tabla por partida (solo el total de cada partida),
-                       para que el Plan Pro Básico no muestre el desglose tipo APU.
+_ETIQUETAS_MEDIDA = (
+    "volumen", "superficie", "area", "área", "metros", "metraje",
+    "largo", "longitud", "medida", "peso", "cantidad total",
+)
+
+
+def _medida_de_partida(rubro, partida):
+    """Devuelve (cantidad, unidad) de la partida desde el registro de cubicación.
+    La medida se guarda como primer item en materiales_persistente (ver registrar_pdf).
+    Si no se puede determinar, devuelve (None, None) y la partida se trata como global."""
+    import re
+    registro = st.session_state.get("materiales_persistente", {}).get(f"{rubro}||{partida}")
+    if not registro:
+        return None, None
+    items = registro.get("items") or []
+    if not items:
+        return None, None
+    try:
+        etiqueta, valor = items[0][0], items[0][1]
+    except (IndexError, TypeError):
+        return None, None
+    if not any(p in str(etiqueta).lower() for p in _ETIQUETAS_MEDIDA):
+        return None, None
+    m = re.search(r"(-?\d+(?:[.,]\d+)?)\s*(m³|m3|m²|m2|ml|kg|m)?", str(valor))
+    if not m:
+        return None, None
+    try:
+        cantidad = float(m.group(1).replace(",", "."))
+    except ValueError:
+        return None, None
+    if cantidad <= 0:
+        return None, None
+    unidad = m.group(2) or ""
+    unidad = {"m3": "m³", "m2": "m²"}.get(unidad, unidad)
+    return cantidad, (unidad or "gl")
+
+
+def construir_itemizado(datos_pres):
+    """Convierte los items (nivel material) en un itemizado jerárquico por partida.
+
+    Devuelve (capitulos, costo_directo). Cada capítulo:
+        {"codigo": "1", "rubro": "Hormigón", "total": 0, "partidas": [...]}
+    Cada partida:
+        {"codigo": "1.1", "partida": "Radier", "unidad": "m³", "cantidad": 4.73,
+         "materiales": 0, "mano_obra": 0, "total": 0, "pu": 0,
+         "incidencia": 0.0, "detalle": [items de material]}
+
+    La mano de obra global se prorratea entre partidas según su costo de materiales.
     """
+    items = datos_pres.get("items", []) or []
+    total_mat = sum(it.get("subtotal", 0) or 0 for it in items)
+    mo_total = datos_pres.get("mano_obra", 0) or 0
+
+    orden, grupos = [], {}
+    for it in items:
+        clave = (it.get("rubro", ""), it.get("partida", ""))
+        if clave not in grupos:
+            grupos[clave] = {"materiales": 0, "detalle": []}
+            orden.append(clave)
+        grupos[clave]["materiales"] += it.get("subtotal", 0) or 0
+        grupos[clave]["detalle"].append(it)
+
+    n_part = len(orden) or 1
+    capitulos, indice_cap = [], {}
+
+    for rubro, partida in orden:
+        g = grupos[(rubro, partida)]
+        if total_mat > 0:
+            mo_part = mo_total * (g["materiales"] / total_mat)
+        else:
+            mo_part = mo_total / n_part
+        costo = g["materiales"] + mo_part
+
+        cantidad, unidad = _medida_de_partida(rubro, partida)
+        if not cantidad:
+            cantidad, unidad = 1.0, "gl"
+
+        if rubro not in indice_cap:
+            indice_cap[rubro] = len(capitulos)
+            capitulos.append({
+                "codigo": str(len(capitulos) + 1), "rubro": rubro,
+                "partidas": [], "total": 0,
+            })
+        cap = capitulos[indice_cap[rubro]]
+        cap["partidas"].append({
+            "codigo": f"{cap['codigo']}.{len(cap['partidas']) + 1}",
+            "partida": partida, "unidad": unidad, "cantidad": cantidad,
+            "materiales": g["materiales"], "mano_obra": mo_part,
+            "total": costo, "pu": (costo / cantidad) if cantidad else costo,
+            "detalle": g["detalle"],
+        })
+        cap["total"] += costo
+
+    costo_directo = sum(c["total"] for c in capitulos)
+    for c in capitulos:
+        for p in c["partidas"]:
+            p["incidencia"] = (p["total"] / costo_directo * 100) if costo_directo else 0
+    return capitulos, costo_directo
+
+
+def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usuario=None, detallado=False):
+    """Genera el PDF del presupuesto como itemizado por partida.
+
+    detallado=False -> solo el itemizado (Plan Pro Básico).
+    detallado=True  -> itemizado + desglose de materiales por partida (Plan Pro Élite).
+    """
+    CARBON = colors.HexColor("#1E1E1E")
+
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer, pagesize=letter,
         rightMargin=2*cm, leftMargin=2*cm, topMargin=2*cm, bottomMargin=2*cm,
+        title="ObraCubic - Presupuesto", author="ObraCubic",
     )
     styles = getSampleStyleSheet()
     estilo_titulo = ParagraphStyle("TituloP", parent=styles["Title"],
@@ -1666,6 +1772,15 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
         fontSize=10, textColor=GRIS_OSCURO)
     estilo_pie = ParagraphStyle("PieP", parent=styles["Normal"],
         fontSize=8, textColor=colors.grey, alignment=1)
+    celda = ParagraphStyle("CeldaP", parent=styles["Normal"],
+        fontName="Helvetica", fontSize=8.5, leading=11, textColor=GRIS_OSCURO)
+    celda_cab = ParagraphStyle("CabP", parent=celda,
+        fontName="Helvetica-Bold", textColor=colors.white)
+    celda_der = ParagraphStyle("DerP", parent=celda, alignment=2)
+    celda_cen = ParagraphStyle("CenP", parent=celda, alignment=1)
+    celda_cap = ParagraphStyle("CapP", parent=celda,
+        fontName="Helvetica-Bold", fontSize=9, textColor=CARBON)
+    celda_cap_der = ParagraphStyle("CapDerP", parent=celda_cap, alignment=2)
 
     def _clp(v):
         try:
@@ -1673,33 +1788,29 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
         except Exception:
             return "$0"
 
+    def sup(texto):
+        return str(texto).replace("²", "<super>2</super>").replace("³", "<super>3</super>")
+
     story = []
     zona_chile = timezone(timedelta(hours=-4))
     fecha_hoy = datetime.now(zona_chile).strftime("%d/%m/%Y %H:%M")
 
-    # Encabezado con logo (personalizado si es Pro)
+    # --- Encabezado con logo ---
     logo = _obtener_logo_pdf(datos_usuario, estilo_normal)
-
     if datos_usuario and datos_usuario.get("empresa") and "puede_pdf_con_logo" in globals() and puede_pdf_con_logo():
         titulo_enc = f"{datos_usuario['empresa']}<br/><font size=9 color='grey'>Presupuesto de Obra · ObraCubic</font>"
     else:
         titulo_enc = "ObraCubic<br/><font size=9 color='grey'>Presupuesto de Obra</font>"
 
-    encabezado = Table(
-        [[
-            logo,
-            Paragraph(titulo_enc, estilo_titulo)
-        ]],
-        colWidths=[2.5*cm, 14.5*cm]
-    )
+    encabezado = Table([[Paragraph(titulo_enc, estilo_titulo), logo]], colWidths=[14.5*cm, 2.5*cm])
     encabezado.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("ALIGN", (0, 0), (0, 0), "LEFT"),
+        ("ALIGN", (1, 0), (1, 0), "RIGHT"),
     ]))
     story.append(encabezado)
     story.append(HRFlowable(width="100%", thickness=2, color=NARANJA, spaceAfter=6))
 
-    # Datos del proyecto (incluye datos profesionales del usuario si vienen)
+    # --- Datos del proyecto ---
     filas_header = _filas_datos_profesional(datos_usuario) + [
         ["Proyecto:", nombre_proyecto or "Sin nombre"],
         ["Fecha:", fecha_hoy],
@@ -1715,101 +1826,126 @@ def generar_pdf_presupuesto(nombre_proyecto, datos_pres, cliente=None, datos_usu
     ]))
     story.append(tabla_header)
 
-    # Tabla de materiales (Pro Élite) o resumen por partida (Pro Básico)
-    if detallado:
-        story.append(Paragraph("Materiales", estilo_seccion))
-        filas = [["Material", "Cantidad", "Precio unit.", "Subtotal"]]
-        for it in datos_pres.get("items", []):
-            unidad = it.get("unidad", "")
-            unidad_pdf = unidad.replace("m³", "m3").replace("m²", "m2")
-            cant = it.get("cantidad", 0)
-            cant_str = f"{cant:.2f} {unidad_pdf}" if unidad in ("m³", "kg") else f"{cant:.0f} {unidad_pdf}"
-            filas.append([
-                it.get("material", ""),
-                cant_str,
-                _clp(it.get("precio", 0)),
-                _clp(it.get("subtotal", 0)),
-            ])
-        tabla_mat = Table(filas, colWidths=[7*cm, 4*cm, 3*cm, 3*cm])
-    else:
-        story.append(Paragraph("Presupuesto por partida", estilo_seccion))
-        # Agrupar los materiales por (rubro, partida) y sumar solo el total
-        grupos = []          # [[rubro, partida, total], ...] preservando el orden
-        indice = {}
-        for it in datos_pres.get("items", []):
-            clave = (it.get("rubro", ""), it.get("partida", ""))
-            if clave not in indice:
-                indice[clave] = len(grupos)
-                grupos.append([it.get("rubro", ""), it.get("partida", ""), 0])
-            grupos[indice[clave]][2] += it.get("subtotal", 0)
-        filas = [["Rubro", "Partida", "Subtotal"]]
-        for rubro, partida, total in grupos:
-            filas.append([rubro, partida, _clp(total)])
-        tabla_mat = Table(filas, colWidths=[5*cm, 8*cm, 4*cm])
-    tabla_mat.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), NARANJA),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, -1), 9),
-        ("ALIGN", (-1, 0), (-1, -1), "RIGHT"),
-        ("ALIGN", (0, 0), (-2, -1), "LEFT"),
-        ("GRID", (0, 0), (-1, -1), 0.5, colors.lightgrey),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#FFF3E9")]),
-        ("TOPPADDING", (0, 0), (-1, -1), 5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
-    ]))
-    story.append(tabla_mat)
+    # --- Itemizado ---
+    capitulos, costo_directo = construir_itemizado(datos_pres)
 
-    # Totales
-    story.append(Paragraph("Resumen", estilo_seccion))
-    filas_tot = [
-        ["Subtotal materiales", _clp(datos_pres.get("subtotal_materiales", 0))],
-        ["Mano de obra", _clp(datos_pres.get("mano_obra", 0))],
-        [f"Margen de ganancia ({datos_pres.get('margen_pct', 0):.0f}%)", _clp(datos_pres.get("margen", 0))],
-        ["Neto (sin IVA)", _clp(datos_pres.get("neto", 0))],
-        ["IVA (19%)", _clp(datos_pres.get("iva", 0))],
-    ]
-    tabla_tot = Table(filas_tot, colWidths=[13*cm, 4*cm])
-    tabla_tot.setStyle(TableStyle([
-        ("FONTSIZE", (0, 0), (-1, -1), 10),
-        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-        ("LINEABOVE", (0, 3), (-1, 3), 0.5, colors.grey),
+    story.append(Paragraph("Itemizado de partidas", estilo_seccion))
+
+    ANCHOS = [1.3*cm, 6.2*cm, 1.2*cm, 2.0*cm, 2.4*cm, 2.8*cm, 1.6*cm]
+    filas = [[
+        Paragraph("Ítem", celda_cab), Paragraph("Designación", celda_cab),
+        Paragraph("Un.", celda_cab), Paragraph("Cantidad", celda_cab),
+        Paragraph("P. Unitario", celda_cab), Paragraph("Total", celda_cab),
+        Paragraph("%", celda_cab),
+    ]]
+    cmds = [
+        ("BACKGROUND", (0, 0), (-1, 0), NARANJA),
+        ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#DDDDDD")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("TOPPADDING", (0, 0), (-1, -1), 4),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]
+
+    r = 1
+    for cap in capitulos:
+        filas.append([
+            Paragraph(cap["codigo"], celda_cap),
+            Paragraph(cap["rubro"].upper(), celda_cap), "", "", "",
+            Paragraph(_clp(cap["total"]), celda_cap_der), "",
+        ])
+        cmds += [
+            ("SPAN", (1, r), (4, r)),
+            ("BACKGROUND", (0, r), (-1, r), colors.HexColor("#FFE8D6")),
+        ]
+        r += 1
+        for p in cap["partidas"]:
+            filas.append([
+                Paragraph(p["codigo"], celda_cen),
+                Paragraph(p["partida"], celda),
+                Paragraph(sup(p["unidad"]), celda_cen),
+                Paragraph(f"{p['cantidad']:,.2f}".replace(",", "."), celda_der),
+                Paragraph(_clp(p["pu"]), celda_der),
+                Paragraph(_clp(p["total"]), celda_der),
+                Paragraph(f"{p['incidencia']:.1f}", celda_der),
+            ])
+            if r % 2 == 0:
+                cmds.append(("BACKGROUND", (0, r), (-1, r), colors.HexColor("#FAFAFA")))
+            r += 1
+
+    tabla_item = Table(filas, colWidths=ANCHOS, repeatRows=1)
+    tabla_item.setStyle(TableStyle(cmds))
+    story.append(tabla_item)
+
+    # --- Resumen ---
+    story.append(Paragraph("Resumen", estilo_seccion))
+    pct_ggu = datos_pres.get("margen_pct", 0) or 0
+    filas_tot = [
+        ["Materiales", _clp(datos_pres.get("subtotal_materiales", 0))],
+        ["Mano de obra", _clp(datos_pres.get("mano_obra", 0))],
+        ["COSTO DIRECTO", _clp(costo_directo)],
+        [f"Gastos generales y utilidad ({pct_ggu:.0f}%)", _clp(datos_pres.get("margen", 0))],
+        ["Neto (sin IVA)", _clp(datos_pres.get("neto", 0))],
+        ["IVA (19%)", _clp(datos_pres.get("iva", 0))],
+        ["TOTAL PRESUPUESTO", _clp(datos_pres.get("total", 0))],
+    ]
+    tabla_tot = Table(filas_tot, colWidths=[13.2*cm, 4.3*cm])
+    tabla_tot.setStyle(TableStyle([
+        ("FONTSIZE", (0, 0), (-1, -1), 9.5),
+        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 8),
+        ("LINEBELOW", (0, 0), (-1, -2), 0.4, colors.HexColor("#DDDDDD")),
+        ("BACKGROUND", (0, 2), (-1, 2), colors.HexColor("#F2F2F2")),
+        ("FONTNAME", (0, 2), (-1, 2), "Helvetica-Bold"),
+        ("BACKGROUND", (0, 6), (-1, 6), NARANJA),
+        ("TEXTCOLOR", (0, 6), (-1, 6), colors.white),
+        ("FONTNAME", (0, 6), (-1, 6), "Helvetica-Bold"),
+        ("FONTSIZE", (0, 6), (-1, 6), 11),
     ]))
     story.append(tabla_tot)
 
-    # Total con IVA destacado
-    tabla_total = Table(
-        [["TOTAL CON IVA", _clp(datos_pres.get("total", 0))]],
-        colWidths=[13*cm, 4*cm]
-    )
-    tabla_total.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), NARANJA),
-        ("TEXTCOLOR", (0, 0), (-1, -1), colors.white),
-        ("FONTNAME", (0, 0), (-1, -1), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, -1), 13),
-        ("ALIGN", (1, 0), (1, -1), "RIGHT"),
-        ("TOPPADDING", (0, 0), (-1, -1), 8),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
-        ("LEFTPADDING", (0, 0), (-1, -1), 10),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
-    ]))
-    story.append(Spacer(1, 6))
-    story.append(tabla_total)
+    # --- Desglose de materiales por partida (Pro Élite) ---
+    if detallado:
+        story.append(Paragraph("Desglose de materiales por partida", estilo_seccion))
+        for cap in capitulos:
+            for p in cap["partidas"]:
+                if not p["detalle"]:
+                    continue
+                story.append(Spacer(1, 6))
+                story.append(Paragraph(
+                    f"<b>{p['codigo']}  {p['partida']}</b>  ·  "
+                    f"{p['cantidad']:.2f} {sup(p['unidad'])}", celda))
+                fd = [[Paragraph("Material", celda_cab), Paragraph("Un.", celda_cab),
+                       Paragraph("Cantidad", celda_cab), Paragraph("P. unit.", celda_cab),
+                       Paragraph("Subtotal", celda_cab)]]
+                for it in p["detalle"]:
+                    fd.append([
+                        Paragraph(it.get("material", ""), celda),
+                        Paragraph(sup(it.get("unidad", "")), celda_cen),
+                        Paragraph(f"{it.get('cantidad', 0):,.2f}".replace(",", "."), celda_der),
+                        Paragraph(_clp(it.get("precio", 0)), celda_der),
+                        Paragraph(_clp(it.get("subtotal", 0)), celda_der),
+                    ])
+                fd.append([
+                    Paragraph("Mano de obra (prorrateada)", celda), "", "", "",
+                    Paragraph(_clp(p["mano_obra"]), celda_der),
+                ])
+                td = Table(fd, colWidths=[7.5*cm, 1.4*cm, 2.4*cm, 2.8*cm, 3.4*cm])
+                td.setStyle(TableStyle([
+                    ("BACKGROUND", (0, 0), (-1, 0), NARANJA),
+                    ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#DDDDDD")),
+                    ("SPAN", (0, len(fd) - 1), (3, len(fd) - 1)),
+                    ("BACKGROUND", (0, len(fd) - 1), (-1, len(fd) - 1), colors.HexColor("#F2F2F2")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 3),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
+                ]))
+                story.append(td)
 
     story.append(Spacer(1, 14))
     story.append(Paragraph(
-        "Los precios son referenciales y definidos por el usuario. "
-        "Valores netos sin IVA; el IVA se aplica sobre el neto total. "
-        "Este presupuesto es una estimación y debe verificarse con proveedores reales.",
-        estilo_pie
-    ))
-    story.append(Spacer(1, 6))
-    story.append(Paragraph(
-        f"Generado por ObraCubic — {fecha_hoy}",
-        estilo_pie
-    ))
+        "Valores netos (sin IVA) salvo el total. Estimación referencial generada con ObraCubic. "
+        "Verifique los valores antes de comprar.", estilo_pie))
 
     doc.build(story)
     buffer.seek(0)
