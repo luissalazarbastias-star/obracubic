@@ -464,6 +464,64 @@ def medida_de_partida_apu(bloque):
     return 0.0, ""
 
 
+def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0, pct_ggu=25.0):
+    """Arma un APU completo a partir de un bloque de cubicación.
+
+    Usa precios y rendimientos REFERENCIALES: el resultado es un punto de partida
+    que el usuario debe revisar, no una cotización. Queda marcado revisado=False
+    hasta que se guarde manualmente desde el editor.
+
+    Devuelve el mismo dict que consume generar_pdf_apu(), más rubro/revisado.
+    """
+    rubro = bloque.get("rubro", "")
+    partida = bloque.get("partida", "")
+    mats = materiales_de_partida_apu(bloque)
+    medida, uni_med = medida_de_partida_apu(bloque)
+
+    materiales = [{"Descripción": m, "Unidad": u, "Cantidad": c,
+                   "Precio unitario": precio_referencial(m)}
+                  for (m, c, u) in mats]
+
+    # El acero se cobra por kg y comparte nombres con el hormigón (Losa, Pilar...),
+    # así que se distingue por el rubro.
+    if "acero" in rubro.lower():
+        mo_rate, rend = 300, 120
+    else:
+        mo_rate = mano_obra_referencial(partida)
+        rend = rendimiento_referencial(partida)
+
+    mano_obra = []
+    if mo_rate > 0:
+        cuadrilla = round(mo_rate * rend) if rend > 0 else 0
+        mano_obra = [{
+            "Descripción": f"Mano de obra ({partida})",
+            "Unidad": uni_med,
+            "Rendimiento (un/día)": float(rend),
+            "Cuadrilla ($/día)": int(cuadrilla),
+            "Cantidad": medida if medida > 0 else 0.0,
+            "Precio unitario": mo_rate,
+        }]
+
+    sub_mat = sum((m.get("Cantidad") or 0) * (m.get("Precio unitario") or 0) for m in materiales)
+    sub_mo = sum((m.get("Cantidad") or 0) * (m.get("Precio unitario") or 0) for m in mano_obra)
+    monto_leyes = sub_mo * (pct_leyes / 100)
+    monto_herr = sub_mo * (pct_herr / 100)
+    costo_directo = sub_mat + sub_mo + monto_leyes + monto_herr
+    monto_ggu = costo_directo * (pct_ggu / 100)
+    total = costo_directo + monto_ggu
+
+    return {
+        "rubro": rubro, "partida": partida, "unidad": uni_med, "cantidad": medida,
+        "materiales": materiales, "mano_obra": mano_obra,
+        "sub_mat": sub_mat, "sub_mo": sub_mo,
+        "leyes": monto_leyes, "herr": monto_herr,
+        "pct_leyes": pct_leyes, "pct_herr": pct_herr, "pct_ggu": pct_ggu,
+        "costo_directo": costo_directo, "ggu": monto_ggu, "total": total,
+        "precio_unitario": (total / medida) if medida > 0 else 0.0,
+        "revisado": False,
+    }
+
+
 # Precios referenciales NETOS (sin IVA). Valores de ejemplo, el usuario los ajusta.
 # La coincidencia es por palabra clave dentro del nombre del material.
 PRECIOS_REFERENCIALES = [
@@ -657,6 +715,73 @@ def mano_obra_referencial(partida):
         if clave in nombre:
             return precio
     return 0
+
+
+# Rendimiento referencial de cuadrilla: unidades de obra terminadas por jornada.
+# Son valores típicos de obra chilena; el usuario los ajusta a su cuadrilla real.
+# El costo de cuadrilla/día se deriva como: MANO_OBRA_REFERENCIAL x rendimiento,
+# de modo que el precio por unidad no cambia respecto de la versión anterior:
+# solo se hacen visibles los dos factores que ya estaban implícitos en él.
+RENDIMIENTOS_REFERENCIAL = [
+    # (palabra_clave_en_minusculas, rendimiento). Más específico primero.
+    ("moldaje", 12),          # m²/día
+    ("emplantillado", 20),    # m²/día
+    ("sobrecimiento", 1.6),   # m³/día
+    ("cimiento", 2.0),        # m³/día
+    ("radier", 20),           # m²/día
+    ("losa", 3.0),            # m³/día
+    ("pilar", 1.2),           # m³/día
+    ("viga", 1.5),            # m³/día
+    ("muro horm", 1.5),       # m³/día
+    ("hormig", 1.8),          # m³/día
+    ("ladrillo", 8),          # m²/día
+    ("bloque", 10),           # m²/día
+    ("tabique", 14),          # m²/día
+    ("metalcon", 14),         # m²/día
+    ("estuco", 10),           # m²/día
+    ("pintura", 45),          # m²/día
+    ("cielo", 12),            # m²/día
+    ("revestimiento", 10),    # m²/día
+    ("cerámic", 10),          # m²/día
+    ("ceramic", 10),          # m²/día
+    ("piso", 16),             # m²/día
+    ("pavimento", 16),        # m²/día
+    ("cubierta", 14),         # m²/día
+    ("techumbre", 14),        # m²/día
+    ("cierre", 12),           # ml/día
+    ("zócalo", 60),           # ml/día
+    ("zocalo", 60),           # ml/día
+]
+
+
+def rendimiento_referencial(partida):
+    """Rendimiento referencial de cuadrilla (unidades por jornada) según el nombre
+    de la partida. Devuelve 0 si no hay referencia."""
+    nombre = (partida or "").lower()
+    for clave, rend in RENDIMIENTOS_REFERENCIAL:
+        if clave in nombre:
+            return rend
+    return 0
+
+
+def pu_mano_obra(rendimiento, costo_cuadrilla_dia, pu_manual=0):
+    """Precio de mano de obra por unidad de obra.
+
+    Si hay rendimiento y costo de cuadrilla, el precio se calcula:
+        PU = costo cuadrilla/día ÷ rendimiento (unidades/día)
+    Si no, se respeta el precio unitario que el usuario haya escrito a mano.
+    """
+    try:
+        r = float(rendimiento or 0)
+        c = float(costo_cuadrilla_dia or 0)
+    except (TypeError, ValueError):
+        r = c = 0
+    if r > 0 and c > 0:
+        return c / r
+    try:
+        return float(pu_manual or 0)
+    except (TypeError, ValueError):
+        return 0.0
 
 
 # Opciones de marca/tipo por material (precios NETOS). El usuario elige una o usa "Otro".
@@ -1580,12 +1705,13 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
     S.append(Spacer(1, 4))
     S.append(HRFlowable(width="100%", thickness=2, color=NARANJA, spaceAfter=8))
 
-    def tabla(titulo, filas, encabezados):
+    def tabla(titulo, filas, encabezados, anchos=None):
         S.append(Paragraph(titulo, h_sec))
         data = [[Paragraph(h, celda_b) for h in encabezados]]
         for f in filas:
             data.append([Paragraph(sup(c), celda) for c in f])
-        anchos = [6.6 * cm, 2.2 * cm, 2.4 * cm, 2.7 * cm, 3.0 * cm]
+        if anchos is None:
+            anchos = [6.6 * cm, 2.2 * cm, 2.4 * cm, 2.7 * cm, 3.0 * cm]
         t = Table(data, colWidths=anchos)
         t.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), NARANJA),
@@ -1607,12 +1733,28 @@ def generar_pdf_apu(datos_apu, datos_usuario=None):
     S.append(Paragraph(f"Subtotal materiales: <b>{clp(datos_apu.get('sub_mat', 0))}</b>", h_meta))
 
     # Mano de obra
-    filas_mo = [[m.get("Descripción", ""), m.get("Unidad", ""), f"{m.get('Cantidad', 0):.2f}",
+    def _rend_txt(m):
+        r = m.get("Rendimiento (un/día)") or 0
+        u = m.get("Unidad") or "un"
+        return f"{float(r):.2f} {u}/día" if r else "—"
+
+    def _cuad_txt(m):
+        c = m.get("Cuadrilla ($/día)") or 0
+        return f"{clp(c)}/día" if c else "—"
+
+    filas_mo = [[m.get("Descripción", ""), m.get("Unidad", ""),
+                 _rend_txt(m), _cuad_txt(m), f"{m.get('Cantidad', 0):.2f}",
                  clp(m.get("Precio unitario", 0)),
-                 clp(m.get("Cantidad", 0) * m.get("Precio unitario", 0))]
+                 clp((m.get("Cantidad", 0) or 0) * (m.get("Precio unitario", 0) or 0))]
                 for m in datos_apu.get("mano_obra", []) if m.get("Descripción")]
-    tabla("2. Mano de obra", filas_mo, ["Descripción", "Unidad", "Cantidad", "P. unitario", "Subtotal"])
+    tabla("2. Mano de obra", filas_mo,
+          ["Descripción", "Unidad", "Rendimiento", "Cuadrilla", "Cantidad", "P. unitario", "Subtotal"],
+          anchos=[4.0 * cm, 1.5 * cm, 2.5 * cm, 2.5 * cm, 1.9 * cm, 2.2 * cm, 2.3 * cm])
     S.append(Paragraph(f"Subtotal mano de obra: <b>{clp(datos_apu.get('sub_mo', 0))}</b>", h_meta))
+    if any((m.get("Rendimiento (un/día)") or 0) > 0 for m in datos_apu.get("mano_obra", [])):
+        S.append(Paragraph(
+            "Precio unitario de mano de obra = costo de cuadrilla por jornada ÷ rendimiento.",
+            ParagraphStyle("nota", parent=h_meta, fontSize=7.5, textColor=colors.HexColor("#888888"))))
 
     # Recargos y totales
     S.append(Paragraph("3. Recargos y totales", h_sec))
@@ -7416,19 +7558,27 @@ if option == "APU":
                     # El acero (enfierradura) se cobra por kg y comparte nombres con el
                     # hormigón (Losa, Pilar...), así que se distingue por el rubro.
                     if "acero" in rubro_bloque.lower():
-                        mo_rate = 300  # enfierradura ~$300/kg neto (referencial)
+                        mo_rate = 300   # enfierradura ~$300/kg neto (referencial)
+                        rend = 120      # kg/día de cuadrilla de enfierradura
                     else:
                         mo_rate = mano_obra_referencial(nombre_partida)
+                        rend = rendimiento_referencial(nombre_partida)
                     if mo_rate > 0:
+                        # El costo de cuadrilla/día se deriva del precio por unidad y el
+                        # rendimiento, de modo que PU = cuadrilla ÷ rendimiento = mo_rate.
+                        cuadrilla = round(mo_rate * rend) if rend > 0 else 0
                         st.session_state["apu_mo_data"] = [
                             {"Descripción": f"Mano de obra ({nombre_partida})",
                              "Unidad": uni_med,
+                             "Rendimiento (un/día)": float(rend),
+                             "Cuadrilla ($/día)": int(cuadrilla),
                              "Cantidad": medida if medida > 0 else 0.0,
                              "Precio unitario": mo_rate}
                         ]
                     else:
                         st.session_state["apu_mo_data"] = [
-                            {"Descripción": "", "Unidad": "", "Cantidad": 0.0, "Precio unitario": 0}]
+                            {"Descripción": "", "Unidad": "", "Rendimiento (un/día)": 0.0,
+                             "Cuadrilla ($/día)": 0, "Cantidad": 0.0, "Precio unitario": 0}]
                     st.session_state["apu_partida"] = nombre_partida
                     if medida > 0:
                         st.session_state["apu_cantidad"] = medida
@@ -7439,6 +7589,93 @@ if option == "APU":
                     st.rerun()
         else:
             st.info("💡 Cubica una partida en la sección **Cubicacion** y luego vuelve aquí para generar su APU automático. También puedes llenarlo a mano abajo.")
+
+        # --- Generar TODOS los APU de una vez ---
+        st.session_state.setdefault("apus_guardados", {})
+        if persistente_apu:
+            with st.container(border=True):
+                st.markdown("#### ⚡ Generar todos los APU de una vez")
+                st.caption(
+                    f"Arma un APU para cada una de las **{len(persistente_apu)} partidas cubicadas**, "
+                    "con precios y rendimientos referenciales. Quedan marcados *sin revisar* "
+                    "hasta que los abras y ajustes."
+                )
+                gt1, gt2, gt3 = st.columns(3)
+                with gt1:
+                    lote_leyes = st.number_input("Leyes sociales (%)", min_value=0.0, value=45.0,
+                                                 step=1.0, key="lote_leyes")
+                with gt2:
+                    lote_herr = st.number_input("Herramientas (%)", min_value=0.0, value=5.0,
+                                                step=1.0, key="lote_herr")
+                with gt3:
+                    lote_ggu = st.number_input("Gastos grales. + utilidad (%)", min_value=0.0,
+                                               value=25.0, step=1.0, key="lote_ggu")
+
+                if st.button(f"⚡ Generar los {len(persistente_apu)} APU", type="primary",
+                             use_container_width=True, key="btn_generar_lote"):
+                    generados, sin_medida = 0, []
+                    for _clave, _bloque in persistente_apu.items():
+                        try:
+                            _apu = construir_apu_automatico(_bloque, lote_leyes, lote_herr, lote_ggu)
+                        except Exception:
+                            import traceback
+                            print("ERROR generando APU automático:", traceback.format_exc())
+                            continue
+                        # Conservar el estado revisado si ya existía uno editado a mano
+                        _previo = st.session_state["apus_guardados"].get(_clave)
+                        if _previo and _previo.get("revisado"):
+                            continue
+                        st.session_state["apus_guardados"][_clave] = _apu
+                        generados += 1
+                        if not _apu.get("cantidad"):
+                            sin_medida.append(_apu.get("partida", _clave))
+                    st.success(f"Se generaron {generados} APU. Revísalos antes de usarlos.")
+                    if sin_medida:
+                        st.warning("Sin medida detectada (precio unitario en 0): " + ", ".join(sin_medida))
+                    st.rerun()
+
+        # --- Biblioteca de APU del proyecto ---
+        _apus = st.session_state.get("apus_guardados", {})
+        if _apus:
+            _pend = sum(1 for a in _apus.values() if not a.get("revisado"))
+            with st.expander(f"📚 APU del proyecto ({len(_apus)}) · {_pend} sin revisar", expanded=True):
+                st.caption(
+                    "⚠️ Los APU *sin revisar* usan precios y rendimientos referenciales de zona "
+                    "central. **No los envíes a un cliente sin ajustarlos** a tus proveedores y "
+                    "a tu cuadrilla real."
+                )
+                for _clave, _a in list(_apus.items()):
+                    with st.container(border=True):
+                        ca, cb, cc, cd_ = st.columns([4, 2, 1.2, 1])
+                        with ca:
+                            _estado = "✅ Revisado" if _a.get("revisado") else "⚠️ Sin revisar"
+                            st.markdown(f"**{_a.get('partida', '')}**")
+                            st.caption(f"{_a.get('rubro', '')}  ·  {_estado}")
+                        with cb:
+                            _uni = _a.get("unidad") or "un"
+                            if _a.get("precio_unitario"):
+                                st.markdown(f"**{fmt_clp(_a['precio_unitario'])}** / {_uni}")
+                            else:
+                                st.markdown("**—**")
+                            st.caption(f"Total {fmt_clp(_a.get('total', 0))}")
+                        with cc:
+                            if st.button("✏️ Abrir", key=f"abrir_apu_{_clave}".replace(" ", "_"),
+                                         use_container_width=True):
+                                st.session_state["apu_mat_data"] = _a.get("materiales", [])
+                                st.session_state["apu_mo_data"] = _a.get("mano_obra", [])
+                                st.session_state["apu_partida"] = _a.get("partida", "")
+                                st.session_state["apu_unidad"] = _a.get("unidad", "")
+                                st.session_state["apu_cantidad"] = float(_a.get("cantidad") or 0)
+                                st.session_state["apu_leyes"] = float(_a.get("pct_leyes", 45.0))
+                                st.session_state["apu_herr"] = float(_a.get("pct_herr", 5.0))
+                                st.session_state["apu_ggu"] = float(_a.get("pct_ggu", 25.0))
+                                st.session_state["apu_load_n"] += 1
+                                st.rerun()
+                        with cd_:
+                            if st.button("🗑️", key=f"del_apu_{_clave}".replace(" ", "_"),
+                                         use_container_width=True):
+                                st.session_state["apus_guardados"].pop(_clave, None)
+                                st.rerun()
 
         # --- Datos de la partida ---
         ac1, ac2, ac3 = st.columns([3, 1, 2])
@@ -7470,23 +7707,53 @@ if option == "APU":
 
         # --- Mano de obra (total de la partida) ---
         st.subheader("2. Mano de obra")
+        st.caption(
+            "Si indicas **rendimiento** (cuánto avanza la cuadrilla por jornada) y el "
+            "**costo de cuadrilla/día**, el precio unitario se calcula solo: "
+            "`cuadrilla ÷ rendimiento`. Si los dejas en 0, se usa el precio unitario que escribas."
+        )
+        _COLS_MO = ["Descripción", "Unidad", "Rendimiento (un/día)",
+                    "Cuadrilla ($/día)", "Cantidad", "Precio unitario"]
         df_mo = pd.DataFrame(st.session_state.get("apu_mo_data",
-                             [{"Descripción": "", "Unidad": "", "Cantidad": 0.0, "Precio unitario": 0}]))
-        # Asegurar columnas y orden (por compatibilidad con datos antiguos)
-        for _col in ["Descripción", "Unidad", "Cantidad", "Precio unitario"]:
+                             [{c: ("" if c in ("Descripción", "Unidad") else 0) for c in _COLS_MO}]))
+        # Asegurar columnas y orden (por compatibilidad con APU guardados antes)
+        for _col in _COLS_MO:
             if _col not in df_mo.columns:
                 df_mo[_col] = "" if _col in ("Descripción", "Unidad") else 0
-        df_mo = df_mo[["Descripción", "Unidad", "Cantidad", "Precio unitario"]]
+        df_mo = df_mo[_COLS_MO]
         df_mo = st.data_editor(
             df_mo, num_rows="dynamic", use_container_width=True, key=f"apu_mo_{n}",
             column_config={
                 "Unidad": st.column_config.TextColumn(help="Unidad de la partida (m², ml, m³)"),
+                "Rendimiento (un/día)": st.column_config.NumberColumn(
+                    format="%.2f", help="Cuánto avanza la cuadrilla en una jornada. Ej: 10 m²/día de estuco."),
+                "Cuadrilla ($/día)": st.column_config.NumberColumn(
+                    format="%d", help="Costo diario de la cuadrilla completa, sueldo base sin leyes sociales."),
                 "Cantidad": st.column_config.NumberColumn(format="%.2f", help="Cantidad en la unidad de la partida"),
-                "Precio unitario": st.column_config.NumberColumn(format="%d", help="Lo que cobras por esa unidad"),
+                "Precio unitario": st.column_config.NumberColumn(
+                    format="%d", help="Se recalcula si hay rendimiento y cuadrilla. Si no, escríbelo a mano."),
             },
         )
-        st.session_state["apu_mo_data"] = df_mo.to_dict("records")
-        sub_mo = float((df_mo["Cantidad"].fillna(0) * df_mo["Precio unitario"].fillna(0)).sum())
+
+        # Recalcular el precio unitario donde haya rendimiento y cuadrilla
+        _filas_mo = df_mo.to_dict("records")
+        for _f in _filas_mo:
+            _f["Precio unitario"] = round(pu_mano_obra(
+                _f.get("Rendimiento (un/día)"), _f.get("Cuadrilla ($/día)"),
+                _f.get("Precio unitario")))
+        st.session_state["apu_mo_data"] = _filas_mo
+
+        sub_mo = float(sum((_f.get("Cantidad") or 0) * (_f.get("Precio unitario") or 0)
+                           for _f in _filas_mo))
+        _con_rend = [_f for _f in _filas_mo
+                     if (_f.get("Rendimiento (un/día)") or 0) > 0 and (_f.get("Cuadrilla ($/día)") or 0) > 0]
+        if _con_rend:
+            _d = _con_rend[0]
+            st.caption(
+                f"Ej: {float(_d['Rendimiento (un/día)']):.2f} {_d.get('Unidad') or 'un'}/día  ·  "
+                f"{fmt_clp(_d['Cuadrilla ($/día)'])}/día  →  "
+                f"{fmt_clp(_d['Precio unitario'])} por {_d.get('Unidad') or 'unidad'}"
+            )
         st.info(f"Subtotal mano de obra: {fmt_clp(sub_mo)}")
 
         # --- Porcentajes ---
@@ -7536,8 +7803,40 @@ if option == "APU":
                 st.caption("💡 Ingresa la medida de la partida arriba para ver el precio unitario.")
         st.caption("Valores netos (sin IVA). Estimación referencial.")
 
+        # --- Guardar el APU en el proyecto (queda marcado como revisado) ---
+        _cg1, _cg2 = st.columns(2)
+        with _cg1:
+            if st.button("💾 Guardar APU en el proyecto", type="primary",
+                         use_container_width=True, key="btn_guardar_apu"):
+                if not (apu_partida or "").strip():
+                    st.error("Ponle nombre a la partida antes de guardarla.")
+                else:
+                    _rubro_guardar = ""
+                    for _k, _v in st.session_state.get("materiales_persistente", {}).items():
+                        if _v.get("partida") == apu_partida:
+                            _rubro_guardar = _v.get("rubro", "")
+                            break
+                    _clave_g = f"{_rubro_guardar}||{apu_partida}"
+                    st.session_state.setdefault("apus_guardados", {})
+                    st.session_state["apus_guardados"][_clave_g] = {
+                        "rubro": _rubro_guardar, "partida": apu_partida,
+                        "unidad": apu_unidad, "cantidad": apu_cantidad,
+                        "materiales": st.session_state.get("apu_mat_data", []),
+                        "mano_obra": st.session_state.get("apu_mo_data", []),
+                        "sub_mat": sub_mat, "sub_mo": sub_mo,
+                        "leyes": monto_leyes, "herr": monto_herr,
+                        "pct_leyes": pct_leyes, "pct_herr": pct_herr, "pct_ggu": pct_ggu,
+                        "costo_directo": costo_directo, "ggu": monto_ggu,
+                        "total": total_partida, "precio_unitario": precio_unitario,
+                        "revisado": True,
+                    }
+                    st.success(f"APU de «{apu_partida}» guardado y marcado como revisado.")
+                    st.rerun()
+
         # --- Exportar APU a PDF ---
-        if st.button("📄 Exportar APU a PDF", use_container_width=True):
+        with _cg2:
+            _exportar_apu = st.button("📄 Exportar APU a PDF", use_container_width=True)
+        if _exportar_apu:
             try:
                 datos_apu = {
                     "partida": apu_partida, "unidad": apu_unidad, "cantidad": apu_cantidad,
