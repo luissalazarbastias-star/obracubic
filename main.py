@@ -562,23 +562,16 @@ def construir_apu_automatico(bloque, pct_leyes=45.0, pct_herr=5.0,
 
     # El acero se cobra por kg y comparte nombres con el hormigón (Losa, Pilar...),
     # así que se distingue por el rubro.
-    if "acero" in rubro.lower():
-        mo_rate, rend = 300, 120
-    else:
-        mo_rate = mano_obra_referencial(partida)
-        rend = rendimiento_referencial(partida)
-
-    mano_obra = []
-    if mo_rate > 0:
-        cuadrilla = round(mo_rate * rend) if rend > 0 else 0
-        mano_obra = [{
-            "Descripción": f"Mano de obra ({partida})",
-            "Unidad": uni_med,
-            "Rendimiento (un/día)": float(rend),
-            "Cuadrilla ($/día)": int(cuadrilla),
-            "Cantidad": medida if medida > 0 else 0.0,
-            "Precio unitario": mo_rate,
-        }]
+    _busca = "enfierradura" if "acero" in rubro.lower() else partida
+    rend = rendimiento_referencial(_busca)
+    mano_obra = [{
+        "Categoría": _cat,
+        "Unidad": uni_med,
+        "Jornadas por unidad": float(_j),
+        "Sueldo día": sueldo_categoria(_cat),
+        "Cantidad": medida if medida > 0 else 0.0,
+        "Precio unitario": round(pu_mano_obra(_j, sueldo_categoria(_cat))),
+    } for _cat, _j in jornadas_referenciales(_busca)]
 
     sub_mat = sum((m.get("Cantidad") or 0) * (m.get("Precio unitario") or 0) for m in materiales)
     sub_mo = sum((m.get("Cantidad") or 0) * (m.get("Precio unitario") or 0) for m in mano_obra)
@@ -814,36 +807,61 @@ def mano_obra_referencial(partida):
 # El costo de cuadrilla/día se deriva como: MANO_OBRA_REFERENCIAL x rendimiento,
 # de modo que el precio por unidad no cambia respecto de la versión anterior:
 # solo se hacen visibles los dos factores que ya estaban implícitos en él.
-RENDIMIENTOS_REFERENCIAL = [
-    # (palabra_clave_en_minusculas, rendimiento). Más específico primero.
-    ("moldaje", 12),          # m²/día
-    ("emplantillado", 20),    # m²/día
-    ("sobrecimiento", 1.6),   # m³/día
-    ("cimiento", 2.0),        # m³/día
-    ("radier", 20),           # m²/día
-    ("losa", 3.0),            # m³/día
-    ("pilar", 1.2),           # m³/día
-    ("viga", 1.5),            # m³/día
-    ("muro horm", 1.5),       # m³/día
-    ("hormig", 1.8),          # m³/día
-    ("ladrillo", 8),          # m²/día
-    ("bloque", 10),           # m²/día
-    ("tabique", 14),          # m²/día
-    ("metalcon", 14),         # m²/día
-    ("estuco", 10),           # m²/día
-    ("pintura", 45),          # m²/día
-    ("cielo", 12),            # m²/día
-    ("revestimiento", 10),    # m²/día
-    ("cerámic", 10),          # m²/día
-    ("ceramic", 10),          # m²/día
-    ("piso", 16),             # m²/día
-    ("pavimento", 16),        # m²/día
-    ("cubierta", 14),         # m²/día
-    ("techumbre", 14),        # m²/día
-    ("cierre", 12),           # ml/día
-    ("zócalo", 60),           # ml/día
-    ("zocalo", 60),           # ml/día
+# Mano de obra referencial en JORNADAS-HOMBRE por unidad de obra: cuánto tarda
+# UNA persona de esa categoría en ejecutar una unidad. Es el modelo que usa
+# ONDAC y no depende del tamaño de la cuadrilla: si van dos, la faena dura la
+# mitad y el costo por unidad es el mismo.
+#
+# Formato: (palabra_clave, [(categoría, jornadas por unidad), ...])
+# Las tres partidas de hormigón están calibradas contra actividades de ONDAC
+# (emplantillado 0,8 j/m³ · G25 1,0 + 0,2 j/m³ · confección con betonera 0,9 j/m³).
+# El resto son estimaciones de obra: ajústalas contra tu propia experiencia.
+MANO_OBRA_JORNADAS = [
+    # --- Hormigones (por m³ salvo indicación) ---
+    ("moldaje",        [("Carpintero de obra", 0.09), ("Ayudante", 0.09)]),        # m²
+    ("emplantillado",  [("Concretero", 0.80)]),                                    # m³ · ONDAC 00100
+    ("sobrecimiento",  [("Concretero", 1.00), ("Maestro de segunda", 0.20)]),      # m³
+    ("cimiento",       [("Concretero", 0.90), ("Ayudante", 0.30)]),                # m³
+    ("radier",         [("Concretero", 0.10), ("Ayudante", 0.10)]),                # m²
+    ("losa",           [("Concretero", 1.00), ("Maestro de segunda", 0.20)]),      # m³ · ONDAC 00223
+    ("pilar",          [("Concretero", 1.20), ("Maestro de segunda", 0.30)]),      # m³
+    ("viga",           [("Concretero", 1.10), ("Maestro de segunda", 0.25)]),      # m³
+    ("muro horm",      [("Concretero", 1.00), ("Maestro de segunda", 0.25)]),      # m³
+    ("hormig",         [("Concretero", 0.90), ("Maestro de segunda", 0.20)]),      # m³ · ONDAC 08026
+    # --- Albañilería y tabiques (por m²) ---
+    ("ladrillo",       [("Albañil", 0.20), ("Ayudante", 0.20)]),
+    ("bloque",         [("Albañil", 0.16), ("Ayudante", 0.16)]),
+    ("tabique",        [("Carpintero de obra", 0.11), ("Ayudante", 0.11)]),
+    ("metalcon",       [("Carpintero de obra", 0.11), ("Ayudante", 0.11)]),
+    # --- Terminaciones (por m²) ---
+    ("estuco",         [("Maestro de segunda", 0.13), ("Ayudante", 0.13)]),
+    ("pintura",        [("Pintor", 0.04), ("Ayudante", 0.02)]),
+    ("cielo",          [("Carpintero de obra", 0.10), ("Ayudante", 0.10)]),
+    ("revestimiento",  [("Maestro de segunda", 0.14), ("Ayudante", 0.14)]),
+    ("cerámic",        [("Maestro de segunda", 0.15), ("Ayudante", 0.10)]),
+    ("ceramic",        [("Maestro de segunda", 0.15), ("Ayudante", 0.10)]),
+    ("piso",           [("Maestro de segunda", 0.10), ("Ayudante", 0.07)]),
+    ("pavimento",      [("Maestro de segunda", 0.10), ("Ayudante", 0.07)]),
+    # --- Cubierta (por m²) ---
+    ("cubierta",       [("Carpintero de obra", 0.11), ("Ayudante", 0.11)]),
+    ("techumbre",      [("Carpintero de obra", 0.11), ("Ayudante", 0.11)]),
+    # --- Cierres y zócalos (por ml) ---
+    ("cierre",         [("Maestro de segunda", 0.09), ("Ayudante", 0.09)]),
+    ("zócalo",         [("Maestro de segunda", 0.02)]),
+    ("zocalo",         [("Maestro de segunda", 0.02)]),
+    # --- Enfierradura (por kg) ---
+    ("enfierradura",   [("Enfierrador", 0.008), ("Ayudante", 0.004)]),
+    ("acero",          [("Enfierrador", 0.008), ("Ayudante", 0.004)]),
 ]
+
+
+def jornadas_referenciales(partida):
+    """Devuelve [(categoría, jornadas por unidad)] según el nombre de la partida."""
+    nombre = (partida or "").lower()
+    for clave, lista in MANO_OBRA_JORNADAS:
+        if clave in nombre:
+            return list(lista)
+    return []
 
 
 # ---------------------------------------------------------------
@@ -941,33 +959,72 @@ def sugerencias_varios(partida, medida):
 
 
 def rendimiento_referencial(partida):
-    """Rendimiento referencial de cuadrilla (unidades por jornada) según el nombre
-    de la partida. Devuelve 0 si no hay referencia."""
-    nombre = (partida or "").lower()
-    for clave, rend in RENDIMIENTOS_REFERENCIAL:
-        if clave in nombre:
-            return rend
-    return 0
+    """Rendimiento de la cuadrilla completa (unidades por jornada), derivado de
+    las jornadas-hombre. Si la cuadrilla es 1 concretero a 0,8 j/m³ y un ayudante
+    a 0,3 j/m³, la persona más lenta marca el ritmo: 1/0,8 = 1,25 m³/día.
+    Se usa para estimar los días de arriendo de equipos."""
+    lista = jornadas_referenciales(partida)
+    if not lista:
+        return 0
+    mayor = max((j for _cat, j in lista if j > 0), default=0)
+    return round(1 / mayor, 2) if mayor > 0 else 0
 
 
-def pu_mano_obra(rendimiento, costo_cuadrilla_dia, pu_manual=0):
+# Sueldo base referencial por categoría, en pesos por JORNADA, sin leyes
+# sociales (esas se suman aparte como % sobre la mano de obra).
+# Valores de mercado para zona central; el usuario los ajusta a su realidad.
+SUELDOS_CATEGORIA = {
+    "Maestro de primera": 38000,
+    "Maestro de segunda": 32000,
+    "Albañil": 33000,
+    "Concretero": 30000,
+    "Carpintero de obra": 34000,
+    "Enfierrador": 33000,
+    "Pintor": 30000,
+    "Ayudante": 26000,
+    "Jornal": 24000,
+}
+CATEGORIAS_MO = list(SUELDOS_CATEGORIA.keys())
+
+
+def sueldo_categoria(categoria):
+    return SUELDOS_CATEGORIA.get((categoria or "").strip(), 0)
+
+
+def pu_mano_obra(jornadas_por_unidad, sueldo_dia, pu_manual=0):
     """Precio de mano de obra por unidad de obra.
 
-    Si hay rendimiento y costo de cuadrilla, el precio se calcula:
-        PU = costo cuadrilla/día ÷ rendimiento (unidades/día)
-    Si no, se respeta el precio unitario que el usuario haya escrito a mano.
+    Modelo de jornadas-hombre (el que usa ONDAC): cuánto tarda UNA persona
+    de esa categoría en hacer una unidad de obra.
+
+        PU = jornadas por unidad × sueldo por jornada
+
+    La ventaja sobre el rendimiento de cuadrilla es que no depende de cuánta
+    gente se ponga: si van dos, la faena dura la mitad y el costo por unidad
+    es el mismo. Si faltan datos, se respeta el precio escrito a mano.
     """
     try:
-        r = float(rendimiento or 0)
-        c = float(costo_cuadrilla_dia or 0)
+        j = float(jornadas_por_unidad or 0)
+        s = float(sueldo_dia or 0)
     except (TypeError, ValueError):
-        r = c = 0
-    if r > 0 and c > 0:
-        return c / r
+        j = s = 0
+    if j > 0 and s > 0:
+        return j * s
     try:
         return float(pu_manual or 0)
     except (TypeError, ValueError):
         return 0.0
+
+
+def jornadas_desde_rendimiento(rendimiento_cuadrilla, personas=1):
+    """Convierte un rendimiento de cuadrilla (un/día) a jornadas-hombre por
+    unidad. Sirve para migrar los valores antiguos."""
+    try:
+        r = float(rendimiento_cuadrilla or 0)
+        n = float(personas or 1)
+    except (TypeError, ValueError):
+        return 0.0
+    return (n / r) if r > 0 else 0.0
 
 
 # Opciones de marca/tipo por material (precios NETOS). El usuario elige una o usa "Otro".
@@ -1938,27 +1995,29 @@ def _story_apu(datos_apu, datos_usuario=None):
         S.append(Paragraph(f"Subtotal equipos: <b>{clp(datos_apu.get('sub_equipos', 0))}</b>", h_meta))
 
     # Mano de obra
-    def _rend_txt(m):
-        r = m.get("Rendimiento (un/día)") or 0
+    def _jorn_txt(m):
+        j = m.get("Jornadas por unidad") or 0
         u = m.get("Unidad") or "un"
-        return f"{float(r):.2f} {u}/día" if r else "—"
+        return f"{float(j):.4f}".rstrip("0").rstrip(".") + f" j/{u}" if j else "—"
 
-    def _cuad_txt(m):
-        c = m.get("Cuadrilla ($/día)") or 0
-        return f"{clp(c)}/día" if c else "—"
+    def _sueldo_txt(m):
+        s = m.get("Sueldo día") or m.get("Cuadrilla ($/día)") or 0
+        return f"{clp(s)}/día" if s else "—"
 
-    filas_mo = [[m.get("Descripción", ""), m.get("Unidad", ""),
-                 _rend_txt(m), _cuad_txt(m), f"{m.get('Cantidad', 0):.2f}",
+    filas_mo = [[m.get("Categoría") or m.get("Descripción", ""), m.get("Unidad", ""),
+                 _jorn_txt(m), _sueldo_txt(m), f"{m.get('Cantidad', 0):.2f}",
                  clp(m.get("Precio unitario", 0)),
                  clp((m.get("Cantidad", 0) or 0) * (m.get("Precio unitario", 0) or 0))]
-                for m in datos_apu.get("mano_obra", []) if m.get("Descripción")]
+                for m in datos_apu.get("mano_obra", [])
+                if (m.get("Categoría") or m.get("Descripción"))]
     tabla("C. Mano de obra", filas_mo,
-          ["Descripción", "Unidad", "Rendimiento", "Cuadrilla", "Cantidad", "P. unitario", "Subtotal"],
-          anchos=[4.0 * cm, 1.5 * cm, 2.5 * cm, 2.5 * cm, 1.9 * cm, 2.2 * cm, 2.3 * cm])
+          ["Categoría", "Unidad", "Jornadas/un.", "Sueldo día", "Cantidad", "P. unitario", "Subtotal"],
+          anchos=[3.7 * cm, 1.5 * cm, 2.6 * cm, 2.6 * cm, 1.9 * cm, 2.2 * cm, 2.3 * cm])
     S.append(Paragraph(f"Subtotal mano de obra: <b>{clp(datos_apu.get('sub_mo', 0))}</b>", h_meta))
-    if any((m.get("Rendimiento (un/día)") or 0) > 0 for m in datos_apu.get("mano_obra", [])):
+    if any((m.get("Jornadas por unidad") or 0) > 0 for m in datos_apu.get("mano_obra", [])):
         S.append(Paragraph(
-            "Precio unitario de mano de obra = costo de cuadrilla por jornada ÷ rendimiento.",
+            "Precio unitario de mano de obra = jornadas por unidad × sueldo por jornada. "
+            "Las jornadas son de una persona, así que el costo no depende del tamaño de la cuadrilla.",
             ParagraphStyle("nota", parent=h_meta, fontSize=7.5, textColor=colors.HexColor("#888888"))))
 
     filas_sc = _filas_seccion("subcontratos")
@@ -8063,34 +8122,28 @@ if option == "APU":
                     # Mano de obra referencial automática (según la partida y su medida).
                     # El acero (enfierradura) se cobra por kg y comparte nombres con el
                     # hormigón (Losa, Pilar...), así que se distingue por el rubro.
-                    if "acero" in rubro_bloque.lower():
-                        mo_rate = 300   # enfierradura ~$300/kg neto (referencial)
-                        rend = 120      # kg/día de cuadrilla de enfierradura
-                    else:
-                        mo_rate = mano_obra_referencial(nombre_partida)
-                        rend = rendimiento_referencial(nombre_partida)
-                    if mo_rate > 0:
-                        # El costo de cuadrilla/día se deriva del precio por unidad y el
-                        # rendimiento, de modo que PU = cuadrilla ÷ rendimiento = mo_rate.
-                        cuadrilla = round(mo_rate * rend) if rend > 0 else 0
+                    _busca_mo = ("enfierradura" if "acero" in rubro_bloque.lower()
+                                 else nombre_partida)
+                    _jorn = jornadas_referenciales(_busca_mo)
+                    if _jorn:
                         st.session_state["apu_mo_data"] = [
-                            {"Descripción": f"Mano de obra ({nombre_partida})",
-                             "Unidad": uni_med,
-                             "Rendimiento (un/día)": float(rend),
-                             "Cuadrilla ($/día)": int(cuadrilla),
+                            {"Categoría": _cat, "Unidad": uni_med,
+                             "Jornadas por unidad": float(_j),
+                             "Sueldo día": sueldo_categoria(_cat),
                              "Cantidad": medida if medida > 0 else 0.0,
-                             "Precio unitario": mo_rate}
+                             "Precio unitario": round(pu_mano_obra(_j, sueldo_categoria(_cat)))}
+                            for _cat, _j in _jorn
                         ]
                     else:
                         st.session_state["apu_mo_data"] = [
-                            {"Descripción": "", "Unidad": "", "Rendimiento (un/día)": 0.0,
-                             "Cuadrilla ($/día)": 0, "Cantidad": 0.0, "Precio unitario": 0}]
+                            {"Categoría": "", "Unidad": "", "Jornadas por unidad": 0.0,
+                             "Sueldo día": 0, "Cantidad": 0.0, "Precio unitario": 0}]
                     st.session_state["apu_partida"] = nombre_partida
                     if medida > 0:
                         st.session_state["apu_cantidad"] = medida
                         st.session_state["apu_unidad"] = uni_med
                     st.session_state["apu_load_n"] += 1  # refrescar las tablas
-                    mo_msg = " y mano de obra referencial" if mo_rate > 0 else ""
+                    mo_msg = f" y {len(_jorn)} línea(s) de mano de obra" if _jorn else ""
                     st.success(f"Cargados {len(mats)} materiales{mo_msg}. Revisa y ajusta los valores.")
                     st.rerun()
         else:
@@ -8306,11 +8359,12 @@ if option == "APU":
                             st.session_state["apu_load_n"] += 1
                             st.rerun()
 
+        # Días de faena para el arriendo de equipos: la persona más lenta marca el ritmo
         _rend_actual = 0.0
-        for _f in st.session_state.get("apu_mo_data", []):
-            if (_f.get("Rendimiento (un/día)") or 0) > 0:
-                _rend_actual = float(_f["Rendimiento (un/día)"])
-                break
+        _j_max = max((float(_f.get("Jornadas por unidad") or 0)
+                      for _f in st.session_state.get("apu_mo_data", [])), default=0.0)
+        if _j_max > 0:
+            _rend_actual = 1 / _j_max
         if not _rend_actual:
             _rend_actual = rendimiento_referencial(st.session_state.get("apu_partida", ""))
 
@@ -8328,51 +8382,68 @@ if option == "APU":
         # --- Mano de obra (total de la partida) ---
         st.subheader("C. Mano de obra")
         st.caption(
-            "Si indicas **rendimiento** (cuánto avanza la cuadrilla por jornada) y el "
-            "**costo de cuadrilla/día**, el precio unitario se calcula solo: "
-            "`cuadrilla ÷ rendimiento`. Si los dejas en 0, se usa el precio unitario que escribas."
+            "**Jornadas por unidad**: cuánto tarda UNA persona de esa categoría en hacer "
+            "una unidad de obra (ej: 0,8 días de concretero por m³). El precio sale de "
+            "`jornadas × sueldo día`. No depende de cuánta gente pongas: si van dos, la "
+            "faena dura la mitad y el costo por unidad es el mismo."
         )
-        _COLS_MO = ["Descripción", "Unidad", "Rendimiento (un/día)",
-                    "Cuadrilla ($/día)", "Cantidad", "Precio unitario"]
-        df_mo = pd.DataFrame(st.session_state.get("apu_mo_data",
-                             [{c: ("" if c in ("Descripción", "Unidad") else 0) for c in _COLS_MO}]))
-        # Asegurar columnas y orden (por compatibilidad con APU guardados antes)
+        _COLS_MO = ["Categoría", "Unidad", "Jornadas por unidad",
+                    "Sueldo día", "Cantidad", "Precio unitario"]
+        _mo_previo = st.session_state.get("apu_mo_data",
+                     [{c: ("" if c in ("Categoría", "Unidad") else 0) for c in _COLS_MO}])
+        # Migrar filas del modelo antiguo (Descripción / Rendimiento / Cuadrilla)
+        for _f in _mo_previo:
+            if "Categoría" not in _f and "Descripción" in _f:
+                _f["Categoría"] = _f.pop("Descripción", "")
+            if "Jornadas por unidad" not in _f and _f.get("Rendimiento (un/día)"):
+                _f["Jornadas por unidad"] = round(
+                    jornadas_desde_rendimiento(_f.get("Rendimiento (un/día)")), 4)
+            if "Sueldo día" not in _f and _f.get("Cuadrilla ($/día)"):
+                _f["Sueldo día"] = _f.get("Cuadrilla ($/día)")
+        df_mo = pd.DataFrame(_mo_previo)
         for _col in _COLS_MO:
             if _col not in df_mo.columns:
-                df_mo[_col] = "" if _col in ("Descripción", "Unidad") else 0
+                df_mo[_col] = "" if _col in ("Categoría", "Unidad") else 0
         df_mo = df_mo[_COLS_MO]
         df_mo = st.data_editor(
             df_mo, num_rows="dynamic", use_container_width=True, key=f"apu_mo_{n}",
             column_config={
+                "Categoría": st.column_config.SelectboxColumn(
+                    options=CATEGORIAS_MO, required=False,
+                    help="Al elegir una categoría se autocompleta su sueldo por jornada."),
                 "Unidad": st.column_config.TextColumn(help="Unidad de la partida (m², ml, m³)"),
-                "Rendimiento (un/día)": st.column_config.NumberColumn(
-                    format="%.2f", help="Cuánto avanza la cuadrilla en una jornada. Ej: 10 m²/día de estuco."),
-                "Cuadrilla ($/día)": st.column_config.NumberColumn(
-                    format="%d", help="Costo diario de la cuadrilla completa, sueldo base sin leyes sociales."),
+                "Jornadas por unidad": st.column_config.NumberColumn(
+                    format="%.4f", help="Días de UNA persona por unidad de obra. Ej: 0,8 días/m³."),
+                "Sueldo día": st.column_config.NumberColumn(
+                    format="%d", help="Sueldo base por jornada, SIN leyes sociales (se suman aparte)."),
                 "Cantidad": st.column_config.NumberColumn(format="%.2f", help="Cantidad en la unidad de la partida"),
                 "Precio unitario": st.column_config.NumberColumn(
-                    format="%d", help="Se recalcula si hay rendimiento y cuadrilla. Si no, escríbelo a mano."),
+                    format="%d", help="Se recalcula como jornadas × sueldo día."),
             },
         )
 
-        # Recalcular el precio unitario donde haya rendimiento y cuadrilla
+        # Autocompletar sueldo según categoría y recalcular el precio unitario
         _filas_mo = df_mo.to_dict("records")
         for _f in _filas_mo:
+            if not (_f.get("Sueldo día") or 0):
+                _f["Sueldo día"] = sueldo_categoria(_f.get("Categoría"))
             _f["Precio unitario"] = round(pu_mano_obra(
-                _f.get("Rendimiento (un/día)"), _f.get("Cuadrilla ($/día)"),
+                _f.get("Jornadas por unidad"), _f.get("Sueldo día"),
                 _f.get("Precio unitario")))
         st.session_state["apu_mo_data"] = _filas_mo
 
         sub_mo = float(sum((_f.get("Cantidad") or 0) * (_f.get("Precio unitario") or 0)
                            for _f in _filas_mo))
-        _con_rend = [_f for _f in _filas_mo
-                     if (_f.get("Rendimiento (un/día)") or 0) > 0 and (_f.get("Cuadrilla ($/día)") or 0) > 0]
-        if _con_rend:
-            _d = _con_rend[0]
+        _con_j = [_f for _f in _filas_mo
+                  if (_f.get("Jornadas por unidad") or 0) > 0 and (_f.get("Sueldo día") or 0) > 0]
+        if _con_j:
+            _d = _con_j[0]
+            _u = _d.get("Unidad") or "unidad"
+            _j = float(_d["Jornadas por unidad"])
             st.caption(
-                f"Ej: {float(_d['Rendimiento (un/día)']):.2f} {_d.get('Unidad') or 'un'}/día  ·  "
-                f"{fmt_clp(_d['Cuadrilla ($/día)'])}/día  →  "
-                f"{fmt_clp(_d['Precio unitario'])} por {_d.get('Unidad') or 'unidad'}"
+                f"Ej: {_j:.4f} jornadas/{_u} × {fmt_clp(_d['Sueldo día'])}/día = "
+                f"{fmt_clp(_d['Precio unitario'])} por {_u}"
+                + (f"  ·  una persona avanza {1/_j:.2f} {_u}/día" if _j > 0 else "")
             )
         st.info(f"Subtotal mano de obra: {fmt_clp(sub_mo)}")
 
