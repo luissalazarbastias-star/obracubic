@@ -8760,4 +8760,4 @@ if option == "Planes":
     st.caption("Si el botón no abre tu correo, escríbenos manualmente a contacto.obracubic@gmail.com")
 
     if _plan_user == "sin_cuenta":
-        st.caption("Crea una cuenta gratis para empezar a usar ObraCubic.").
+        st.caption("Crea una cuenta gratis para empezar a usar ObraCubic.")
