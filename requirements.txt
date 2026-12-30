@@ -1,7 +1,1 @@
 streamlit
-anthropic
-reportlab
-supabase
-openpyxl
-Pillow
-streamlit-option-menu

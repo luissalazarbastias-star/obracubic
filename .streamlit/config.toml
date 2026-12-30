@@ -5,8 +5,8 @@ toolbarMode = "viewer"
 gatherUsageStats = false
 
 [theme]
-primaryColor = "#FF6B00"
-backgroundColor = "#121212"
-secondaryBackgroundColor = "#1E1E1E"
-textColor = "#FFFFFF"
+primaryColor = "#B34700"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F3F7FB"
+textColor = "#0F2A47"
 font = "sans serif"
