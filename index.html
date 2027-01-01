@@ -858,7 +858,7 @@ async function inicia(){
   if(re){abreS(u);modo='nueva';history.replaceState(null,'','#cuenta');ver();sinc(true)}else if(en){history.replaceState(null,'','#inicio');entro(u,q.get('type')==='signup'?'Correo confirmado. Ya estás en tu cuenta.':'');ver()}else{abreS(u);ver();sinc(true);if(PAGO)vuelveP()}
  }catch{pinE('Sin conexión. Se guardará cuando vuelva');if(cta)tsy=setTimeout(()=>sinc(true),3e4)}}
 /* visitas: el servidor solo suma totales por día. Aquí se anota la fecha para contar una vez al día por navegador */
-const YOS=['f69854af-fb96-4f08-a08b-7986ade4431f','e9eb77f8-e665-4188-bb42-33fcc6f5e863'],soyD=()=>!!cta&&YOS.includes(cta.id);
+const YOS=['f69854af-fb96-4f08-a08b-7986ade4431f'],soyD=()=>!!cta&&YOS.includes(cta.id);
 const hoyC=()=>new Date().toLocaleDateString('en-CA',{timeZone:'America/Santiago'});
 function cuentaV(q){if(!web||due||soyD()||navigator.webdriver&&!window.__pv||!/^(obracubic\.cl|localhost)$/.test(location.hostname)||document.hidden)return;
  let v;try{v=JSON.parse(localStorage.getItem('oc-v'))}catch{}const h=hoyC();if(v?.d!==h)v={d:h,p:[]};if(!Array.isArray(v.p))v.p=[];if(v.p.includes(q))return;v.p.push(q);try{localStorage.setItem('oc-v',JSON.stringify(v))}catch{return}
